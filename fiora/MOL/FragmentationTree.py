@@ -1,3 +1,5 @@
+import math
+
 from rdkit import Chem
 from rdkit.Chem import AllChem
 from treelib import Tree
@@ -57,7 +59,12 @@ class Fragment:
         )
 
     def __eq__(self, __o: object) -> bool:
-        if self.neutral_mass != __o.neutral_mass:
+        if not math.isclose(
+            self.neutral_mass,
+            __o.neutral_mass,
+            rel_tol=0.0,
+            abs_tol=constants.MASS_EQUALITY_ABS_TOLERANCE,
+        ):
             return False
         return self.get_morganFinger() == __o.get_morganFinger()
 

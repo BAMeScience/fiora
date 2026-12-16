@@ -41,6 +41,8 @@ ADDUCT_WEIGHTS = {
 PPM = 1 / 1000000
 DEFAULT_PPM = 100 * PPM
 DEFAULT_DALTON = 0.05  # equiv: 100ppm of 500 m/z
+# Allow rounding noise in computed masses, independently of spectral tolerances.
+MASS_EQUALITY_ABS_TOLERANCE = 1e-9  # Da
 MIN_ABS_TOLERANCE = (
     0.01  # 0.02 # Tolerance aplied for small fragment when relative PPM gets too small
 )

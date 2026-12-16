@@ -1,3 +1,4 @@
+import math
 import sys
 import warnings
 from typing import Literal
@@ -19,6 +20,7 @@ from fiora.MOL.constants import (
     ADDUCT_WEIGHTS,
     DEFAULT_MODE_MAP,
     DEFAULT_PPM,
+    MASS_EQUALITY_ABS_TOLERANCE,
     MAX_SUBGRAPH_NODES,
     ORDERED_ELEMENT_LIST_WITH_HYDROGEN,
 )
@@ -74,7 +76,12 @@ class Metabolite:
         return f'<Metabolite: {self.SMILES}>'
 
     def __eq__(self, __o: object) -> bool:
-        if self.ExactMolWeight != __o.ExactMolWeight:
+        if not math.isclose(
+            self.ExactMolWeight,
+            __o.ExactMolWeight,
+            rel_tol=0.0,
+            abs_tol=MASS_EQUALITY_ABS_TOLERANCE,
+        ):
             return False
         # Compare the number of bits=1 to prefilter mismatching Metabolites, since it is a much faster comparison
         if self.morganFingerCountOnes != __o.morganFingerCountOnes:

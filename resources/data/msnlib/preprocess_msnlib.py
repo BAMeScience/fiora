@@ -166,17 +166,18 @@ def _assign_reference_splits(
         )
     other_dfs['test'] = other_dfs['test'].drop_duplicates(subset=['SMILES'])
 
+    # Exact-mass float keys can miss identical structures with reordered atoms.
     lookup_table = {'train': set(), 'val': set(), 'test': set()}
     for key, df_x in other_dfs.items():
         df_x['Metabolite'] = df_x['SMILES'].apply(Metabolite)
         for _, data in df_x.iterrows():
             m = data['Metabolite']
-            lookup_table[key].add((m.ExactMolWeight, m.morganFingerCountOnes))
+            lookup_table[key].add(m.get_morganFinger().ToBinary())
 
     train, val, test = [], [], []
     for gid in df['group_id'].unique():
         m = df[df['group_id'] == gid].iloc[0]['Metabolite']
-        fast_id = (m.ExactMolWeight, m.morganFingerCountOnes)
+        fast_id = m.get_morganFinger().ToBinary()
         found_match = False
         if fast_id in lookup_table['train']:
             for _, data in other_dfs['train'].iterrows():
