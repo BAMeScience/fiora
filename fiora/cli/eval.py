@@ -12,13 +12,14 @@ import pandas as pd
 import torch
 from rdkit import RDLogger
 
-from fiora.GNN.AtomFeatureEncoder import AtomFeatureEncoder
-from fiora.GNN.BondFeatureEncoder import BondFeatureEncoder
-from fiora.GNN.CovariateFeatureEncoder import CovariateFeatureEncoder
+from fiora.GNN.CovariateFeatureEncoder import UnsupportedCategoryError
+from fiora.GNN.encoders import build_feature_encoders
 from fiora.GNN.FioraModel import FioraModel
 from fiora.IO.LibraryLoader import LibraryLoader
+from fiora.MOL.ionization import IONIZATION, validate_fragmentation_depth
 from fiora.MOL.Metabolite import Metabolite
 from fiora.MOL.MetaboliteIndex import MetaboliteIndex
+from fiora.MS.ms_utility import valid_peaks
 from fiora.MS.SimulationFramework import SimulationFramework
 
 RDLogger.DisableLog('rdApp.*')
@@ -72,6 +73,11 @@ def parse_args() -> argparse.Namespace:
         '--y-label',
         default=None,
         help='Prediction target label used during training (default: from model params, fallback compiled_probsALL).',
+    )
+    parser.add_argument(
+        '--ionization',
+        choices=IONIZATION,
+        help='Override the checkpoint ionization policy (older checkpoints: legacy).',
     )
     parser.add_argument(
         '--min-prob',
@@ -188,31 +194,8 @@ def _build_summary_from_columns(row):
 def _prepare_metabolites(
     df: pd.DataFrame, model, progress: bool = True
 ) -> tuple[pd.DataFrame, int]:
-    setup_features = model.model_params.get(
-        'setup_features',
-        [
-            'collision_energy',
-            'molecular_weight',
-            'precursor_mode',
-            'instrument',
-            'element_composition',
-        ],
-    )
-    rt_features = model.model_params.get(
-        'rt_features',
-        ['molecular_weight', 'precursor_mode', 'instrument', 'element_composition'],
-    )
-    setup_sets = model.model_params.get('setup_features_categorical_set')
-
-    node_encoder = AtomFeatureEncoder(
-        feature_list=['symbol', 'num_hydrogen', 'ring_type']
-    )
-    bond_encoder = BondFeatureEncoder(feature_list=['bond_type', 'ring_type'])
-    setup_encoder = CovariateFeatureEncoder(
-        feature_list=setup_features, sets_overwrite=setup_sets
-    )
-    rt_encoder = CovariateFeatureEncoder(
-        feature_list=rt_features, sets_overwrite=setup_sets
+    node_encoder, bond_encoder, setup_encoder, rt_encoder = build_feature_encoders(
+        model.model_params
     )
 
     invalid_rows = []
@@ -249,6 +232,8 @@ def _prepare_metabolites(
 
         try:
             mol.add_metadata(summary, setup_encoder, rt_encoder)
+        except UnsupportedCategoryError as exc:
+            raise ValueError(f'CSV row index {idx!r}: {exc}') from exc
         except Exception:
             invalid_rows.append(idx)
             continue
@@ -283,6 +268,8 @@ def _metric_stats(part: pd.DataFrame, metric: str) -> tuple[float, float] | None
     if metric not in part.columns:
         return None
     vals = pd.to_numeric(part[metric], errors='coerce')
+    if not np.isfinite(vals).all():
+        raise ValueError(f'Cannot summarize {metric!r}: missing or non-finite scores.')
     return float(vals.mean()), float(vals.median())
 
 
@@ -302,7 +289,6 @@ def main() -> None:
     if args.max_rows:
         df = df.iloc[: args.max_rows].copy()
 
-    df = _parse_dict_columns(df, [args.summary_col, args.peaks_col])
     splits = [x.strip() for x in args.splits.split(',') if x.strip()]
     if not splits:
         raise SystemExit('No valid --splits provided.')
@@ -314,7 +300,23 @@ def main() -> None:
     if len(df) == 0:
         raise SystemExit('No rows left after split filtering.')
 
+    df = _parse_dict_columns(df, [args.summary_col, args.peaks_col])
+    use_groundtruth = args.peaks_col in df.columns
+    if use_groundtruth:
+        invalid = df.index[~df[args.peaks_col].map(valid_peaks)]
+        if len(invalid):
+            raise ValueError(
+                f'Invalid peaks in {len(invalid)} selected spectra '
+                f'(first CSV row index {invalid[0]!r}). Expected equal-length lists '
+                'of positive m/z and nonnegative intensities with positive total intensity.'
+            )
+
     model = _load_model(args.model, dev)
+    if args.ionization:
+        model.model_params['ionization'] = args.ionization
+    ionization = model.model_params.get('ionization', 'legacy')
+    validate_fragmentation_depth(args.fragmentation_depth, ionization)
+    print('Ionization:', ionization)
     model.eval()
     y_label = args.y_label or model.model_params.get(
         'training_label', 'compiled_probsALL'
@@ -351,7 +353,6 @@ def main() -> None:
     )
 
     fiora = SimulationFramework(None, dev=dev)
-    use_groundtruth = 'peaks' in df.columns
     if not use_groundtruth:
         print(
             'Warning: peaks column not found. Running prediction without score metrics.'

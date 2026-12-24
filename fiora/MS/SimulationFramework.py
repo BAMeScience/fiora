@@ -1,4 +1,4 @@
-from typing import Dict, Literal
+from typing import Dict
 
 import numpy as np
 import pandas as pd
@@ -6,6 +6,7 @@ import torch
 import torch_geometric as geom
 
 from fiora.MOL.constants import DEFAULT_MODE_MAP
+from fiora.MOL.ionization import validate_fragmentation_depth
 from fiora.MOL.Metabolite import Metabolite
 from fiora.MS.spectral_scores import (
     reweighted_dot,
@@ -34,7 +35,9 @@ class SimulationFramework:
     ):
         if not model:
             model = self.base_model
-        data = metabolite.as_geometric_data(with_labels=False).to(self.dev)
+        data = metabolite.as_geometric_data(
+            with_labels=False, masked=model.model_params.get('ionization') == 'masked'
+        ).to(self.dev)
         if as_batch:
             data = geom.data.Batch.from_data_list([data])
 
@@ -75,10 +78,11 @@ class SimulationFramework:
         self,
         metabolite: Metabolite,
         pred_label: str,
-        precursor_mode: Literal['[M+H]+', '[M-H]-'] = '[M+H]+',
+        precursor_mode: str = '[M+H]+',
         min_intensity: float = 0.001,
         merge_fragment_duplicates: bool = True,
         transform_prob: str = 'None',
+        ionization: str = 'legacy',
     ):
 
         if not self.mode_map:
@@ -86,6 +90,10 @@ class SimulationFramework:
         else:
             mode_map = self.mode_map
 
+        if ionization != 'legacy':
+            validate_fragmentation_depth(
+                metabolite.fragmentation_tree.depth, ionization
+            )
         edge_map = metabolite.fragmentation_tree.edge_map
 
         sim_probs = getattr(metabolite, pred_label)
@@ -96,11 +104,20 @@ class SimulationFramework:
 
         sim_peaks['mz'].append(
             precursor.mz[precursor_mode]
-        )  # TODO allow multiple ion modes of precursor
+            if ionization == 'legacy'
+            else metabolite.get_theoretical_precursor_mz(
+                precursor_mode, ionization=ionization
+            )
+        )
         sim_peaks['intensity'].append(precursor_prob)
         sim_peaks['annotation'].append(precursor.smiles + '//' + precursor_mode)
 
         edge_probs = sim_probs[:-2].unflatten(-1, sizes=(-1, len(mode_map) * 2))
+        edge_probs = edge_probs.tolist()
+        seen = {(sim_peaks['mz'][0], sim_peaks['annotation'][0]): 0}
+        # Preserve the unfiltered base peak for square-root model normalization.
+        candidate_policy = 'charge' if ionization == 'filtered' else ionization
+        excluded = set()
 
         for i, edge in enumerate(metabolite.edges_as_tuples):
             if edge[0] > edge[1]:
@@ -109,76 +126,38 @@ class SimulationFramework:
             if not frags:
                 continue
 
-            lf = frags.get('left')
-            if lf:
-                for mode, idx in mode_map.items():
-                    intensity = edge_probs[i, idx].tolist()
-                    if intensity > min_intensity:
-                        mz = lf.mz[mode]
-                        mode_str = (
-                            mode
-                            if precursor_mode == '[M+H]+'
-                            else mode.replace(']+', ']-')
-                        )
-                        annotation = lf.smiles + '//' + mode_str
-                        merged = False
-                        if merge_fragment_duplicates and (
-                            mz in sim_peaks['mz']
-                        ):  # if exact mz value exists already
-                            for j, mzx in enumerate(sim_peaks['mz']):
-                                if (
-                                    mz == mzx
-                                    and annotation == sim_peaks['annotation'][j]
-                                ):  # check mz and annotation
-                                    sim_peaks['intensity'][j] += (
-                                        intensity  # and intensity if exact same fragments
-                                    )
-                                    merged = True
-                                    break
-                        if merged:
-                            continue
-                        sim_peaks['mz'].append(mz)
-                        sim_peaks['intensity'].append(intensity)
-                        sim_peaks['annotation'].append(annotation)
-            rf = frags.get('right')
-            if rf:
-                for mode, idx in mode_map.items():
-                    idx = (idx + len(mode_map)) % (2 * len(mode_map))
-                    intensity = edge_probs[i, idx].tolist()
-
-                    if intensity > min_intensity:
-                        mz = rf.mz[mode]
-                        mode_str = (
-                            mode
-                            if precursor_mode == '[M+H]+'
-                            else mode.replace(']+', ']-')
-                        )
-                        annotation = rf.smiles + '//' + mode_str
-                        merged = False
-                        if merge_fragment_duplicates and (mz in sim_peaks['mz']):
-                            for j, mzx in enumerate(sim_peaks['mz']):
-                                if (
-                                    mz == mzx
-                                    and annotation == sim_peaks['annotation'][j]
-                                ):
-                                    sim_peaks['intensity'][j] += (
-                                        intensity  # and intensity if exact same fragments
-                                    )
-                                    merged = True
-                                    break
-                        if merged:
-                            continue
-                        sim_peaks['mz'].append(mz)
-                        sim_peaks['intensity'].append(intensity)
-                        sim_peaks['annotation'].append(annotation)
+            for side, offset in (('left', 0), ('right', len(mode_map))):
+                frag = frags.get(side)
+                if frag is None:
+                    continue
+                for channel, label, mz in frag.ion_candidates(
+                    precursor_mode, candidate_policy, channels=mode_map
+                ):
+                    intensity = edge_probs[i][offset + mode_map[channel]]
+                    if not intensity > max(0.0, min_intensity):
+                        continue
+                    annotation = frag.smiles + '//' + label
+                    key = (mz, annotation)
+                    if merge_fragment_duplicates and key in seen:
+                        sim_peaks['intensity'][seen[key]] += intensity
+                        continue
+                    if ionization == 'filtered' and not frag.ion_reference.allows(
+                        label
+                    ):
+                        excluded.add(len(sim_peaks['mz']))
+                    seen[key] = len(sim_peaks['mz'])
+                    sim_peaks['mz'].append(mz)
+                    sim_peaks['intensity'].append(intensity)
+                    sim_peaks['annotation'].append(annotation)
 
         if transform_prob == 'square':
-            max_prob = max(sim_peaks['intensity']) ** 2
+            max_prob = max(sim_peaks['intensity']) ** 2 or 1.0
             for i in range(len(sim_peaks['intensity'])):
                 sim_peaks['intensity'][i] = sim_peaks['intensity'][i] ** 2 / max_prob
 
+        peaks = zip(sim_peaks['mz'], sim_peaks['intensity'], sim_peaks['annotation'])
         combined = sorted(
-            zip(sim_peaks['mz'], sim_peaks['intensity'], sim_peaks['annotation']),
+            (peak for i, peak in enumerate(peaks) if i not in excluded),
             key=lambda t: t[0],
             reverse=True,
         )
@@ -198,6 +177,8 @@ class SimulationFramework:
         as_batch: bool = True,
         min_intensity: float = 0.001,
     ):
+        if model is None:
+            model = self.base_model
         prediction = self.predict_metabolite_property(
             metabolite, model=model, as_batch=as_batch
         )
@@ -218,12 +199,14 @@ class SimulationFramework:
             )
             else 'None'
         )
+        ionization = model.model_params.get('ionization', 'legacy')
         stats['sim_peaks'] = self.simulate_spectrum(
             metabolite,
             base_attr_name + '_pred',
             precursor_mode=metabolite.metadata['precursor_mode'],
             transform_prob=transform_prob,
             min_intensity=min_intensity,
+            ionization=ionization,
         )
 
         # Score performance if groundtruth is available
@@ -234,7 +217,9 @@ class SimulationFramework:
                 prediction['fragment_probs'], groundtruth, dim=0
             ).tolist()  # TODO
             stats['kl_div'] = torch.nn.functional.kl_div(
-                torch.log(prediction['fragment_probs']), groundtruth, reduction='sum'
+                prediction['fragment_probs'].clamp_min(1e-12).log(),
+                groundtruth,
+                reduction='sum',
             ).tolist()
 
         if 'RT_pred' in stats.keys() and 'retention_time' in metabolite.metadata.keys():
@@ -259,7 +244,8 @@ class SimulationFramework:
                 stats['sim_peaks'],
                 transform=np.sqrt,
                 remove_mz=metabolite.get_theoretical_precursor_mz(
-                    ion_type=metabolite.metadata['precursor_mode']
+                    ion_type=metabolite.metadata['precursor_mode'],
+                    ionization=ionization,
                 ),
                 with_bias=True,
             )

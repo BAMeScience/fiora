@@ -30,32 +30,34 @@ class MetaboliteIndex:
         self,
         list_of_metabolites: List[Metabolite],
         graph_mismatch_policy: Literal['ignore', 'recompute'] = 'recompute',
-    ) -> None:
+    ) -> list[tuple[Metabolite, int]]:
+        if graph_mismatch_policy not in ('ignore', 'recompute'):
+            raise ValueError(
+                "Invalid graph_mismatch_policy. Use 'ignore' or 'recompute'."
+            )
         list_of_mismatched_ids = []
 
         for metabolite in list_of_metabolites:
-            id = metabolite.get_id()
-            if id is not None:
-                # Check if metabolite edges align with the index
-                if (
-                    metabolite.edges_as_tuples
-                    == self.metabolite_index[id]['Metabolite'].edges_as_tuples
-                ):
-                    metabolite.add_fragmentation_tree(
-                        self.metabolite_index[id]['FragmentationTree']
-                    )
-                else:
-                    if graph_mismatch_policy == 'recompute':
-                        metabolite.fragment_MOL()
-                    elif graph_mismatch_policy == 'ignore':
-                        metabolite.add_fragmentation_tree(
-                            self.metabolite_index[id]['FragmentationTree']
-                        )
-                    else:
-                        raise ValueError(
-                            "Invalid graph_mismatch_policy. Use 'ignore' or 'recompute'."
-                        )
-                    list_of_mismatched_ids.append((metabolite, id))
+            key = metabolite.get_id()
+            if key is None:
+                continue
+            entry = self.metabolite_index[key]
+            reference = entry['Metabolite']
+            tree = entry['FragmentationTree']
+            # Group identity is order-independent, but tree fragments are indexed
+            # by atom number. Even CCO and OCC have identical edge lists.
+            same_atoms = metabolite is reference or (
+                metabolite.MOL.ToBinary() == reference.MOL.ToBinary()
+            )
+            same_edges = metabolite.edges_as_tuples == reference.edges_as_tuples
+            if not same_atoms or not same_edges:
+                list_of_mismatched_ids.append((metabolite, key))
+            if not same_atoms or (
+                not same_edges and graph_mismatch_policy == 'recompute'
+            ):
+                metabolite.fragment_MOL(depth=tree.depth)
+            else:
+                metabolite.add_fragmentation_tree(tree)
 
         return list_of_mismatched_ids
 

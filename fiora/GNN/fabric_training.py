@@ -25,7 +25,6 @@ def build_loss_kwargs(
     loss_fn,
     with_weights: bool,
     mask: torch.Tensor | None = None,
-    include_segment_ptr: bool = True,
     weight_tensor_override: torch.Tensor | None = None,
 ):
     kwargs = {}
@@ -36,8 +35,13 @@ def build_loss_kwargs(
             else batch['weight_tensor']
         )
         kwargs['weight'] = weight_tensor if mask is None else weight_tensor[mask]
-    if include_segment_ptr and getattr(loss_fn, 'requires_segment_ptr', False):
-        kwargs['segment_ptr'] = y_pred.get('segment_ptr')
+    if getattr(loss_fn, 'requires_segment_ptr', False):
+        ptr = y_pred['segment_ptr']
+        if mask is not None:
+            # Map each original graph boundary to its position after masking.
+            counts = torch.cat([ptr.new_zeros(1), mask.cumsum(0)])
+            ptr = counts[ptr]
+        kwargs['segment_ptr'] = ptr
     return kwargs
 
 
@@ -196,7 +200,7 @@ def run_epoch(
     rt_metric: bool,
     optimizer=None,
     use_validation_mask: bool = False,
-    mask_name: str = 'validation_mask',
+    mask_name: str = 'compiled_validation_maskALL',
     show_progress: bool = False,
     progress_desc: str = '',
     non_blocking_transfer: bool = False,
@@ -232,71 +236,34 @@ def run_epoch(
                     precursor_loss_weight,
                 )
 
+            preds = y_pred['fragment_probs']
+            targets = batch[y_tag]
+            mask = None
             if use_validation_mask:
                 mask = batch[mask_name]
-                if torch.any(mask):
-                    kwargs = build_loss_kwargs(
-                        batch=batch,
-                        y_pred=y_pred,
-                        loss_fn=loss_fn,
-                        with_weights=use_weight_vector,
-                        mask=mask,
-                        include_segment_ptr=False,
-                        weight_tensor_override=weight_tensor,
+                # Older callers specify the per-edge mask rather than the
+                # compiled per-channel one, which also includes both precursors.
+                if mask_name == 'validation_mask' and mask.shape != preds.shape:
+                    mask = batch['compiled_validation_maskALL']
+                if mask.dtype != torch.bool or mask.shape != preds.shape:
+                    raise ValueError(
+                        'Validation mask must be boolean and match the fragment probabilities.'
                     )
-                    loss = loss_fn(
-                        y_pred['fragment_probs'][mask],
-                        batch[y_tag][mask],
-                        **kwargs,
-                    )
-                    if not rt_metric:
-                        safe_metric_update(
-                            metric,
-                            y_pred['fragment_probs'][mask],
-                            batch[y_tag][mask],
-                            kwargs,
-                        )
-                    else:
-                        if with_rt:
-                            safe_metric_update(
-                                metric,
-                                y_pred['rt'][batch['retention_mask']],
-                                batch['retention_time'][batch['retention_mask']],
-                                {},
-                            )
-                        if with_ccs:
-                            safe_metric_update(
-                                metric,
-                                y_pred['ccs'][batch['ccs_mask']],
-                                batch['ccs'][batch['ccs_mask']],
-                                {},
-                            )
-                    loss = add_rt_ccs_loss(
-                        loss=loss,
-                        y_pred=y_pred,
-                        batch=batch,
-                        loss_fn=loss_fn,
-                        with_weights=with_weights,
-                        with_rt=with_rt,
-                        with_ccs=with_ccs,
-                    )
-                    loss_total += float(loss.detach().cpu().item())
-                    loss_batches += 1
-                continue
+                if not mask.any():
+                    continue
+                preds, targets = preds[mask], targets[mask]
 
             kwargs = build_loss_kwargs(
                 batch=batch,
                 y_pred=y_pred,
                 loss_fn=loss_fn,
                 with_weights=use_weight_vector,
-                include_segment_ptr=True,
+                mask=mask,
                 weight_tensor_override=weight_tensor,
             )
-            loss = loss_fn(y_pred['fragment_probs'], batch[y_tag], **kwargs)
+            loss = loss_fn(preds, targets, **kwargs)
             if not rt_metric:
-                safe_metric_update(
-                    metric, y_pred['fragment_probs'], batch[y_tag], kwargs
-                )
+                safe_metric_update(metric, preds, targets, kwargs)
             else:
                 if with_rt:
                     safe_metric_update(

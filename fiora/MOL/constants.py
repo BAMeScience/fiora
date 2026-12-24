@@ -46,7 +46,7 @@ MASS_EQUALITY_ABS_TOLERANCE = 1e-9  # Da
 MIN_ABS_TOLERANCE = (
     0.01  # 0.02 # Tolerance aplied for small fragment when relative PPM gets too small
 )
-# DEFAULT_MODES = ["[M+H]+", "[M-H]+", "[M-3H]+"]
+DEFAULT_PRECURSOR_MODES = ('[M+H]+', '[M-H]-', '[M]+', '[M]-')
 DEFAULT_MODES = [
     '[M+H]+',
     '[M]+',

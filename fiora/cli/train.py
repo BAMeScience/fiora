@@ -13,9 +13,8 @@ import torch
 from rdkit import RDLogger
 from sklearn.model_selection import train_test_split
 
-from fiora.GNN.AtomFeatureEncoder import AtomFeatureEncoder
-from fiora.GNN.BondFeatureEncoder import BondFeatureEncoder
-from fiora.GNN.CovariateFeatureEncoder import CovariateFeatureEncoder
+from fiora.GNN.CovariateFeatureEncoder import UnsupportedCategoryError
+from fiora.GNN.encoders import build_feature_encoders
 from fiora.GNN.fabric_training import seed_everything, train_fabric_loop
 from fiora.GNN.FioraModel import FioraModel
 from fiora.GNN.Losses import (
@@ -26,9 +25,17 @@ from fiora.GNN.Losses import (
     WeightedMSELoss,
     WeightedMSEMetric,
 )
-from fiora.MOL.constants import DEFAULT_MODES, DEFAULT_PPM, MIN_ABS_TOLERANCE, PPM
+from fiora.MOL.constants import (
+    DEFAULT_MODES,
+    DEFAULT_PPM,
+    DEFAULT_PRECURSOR_MODES,
+    MIN_ABS_TOLERANCE,
+    PPM,
+)
+from fiora.MOL.ionization import TRAIN_IONIZATION, validate_fragmentation_depth
 from fiora.MOL.Metabolite import Metabolite
 from fiora.MOL.MetaboliteIndex import MetaboliteIndex
+from fiora.MS.ms_utility import valid_peaks
 
 RDLogger.DisableLog('rdApp.*')
 warnings.filterwarnings('ignore', category=SyntaxWarning)
@@ -116,8 +123,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         '--y-label',
-        default='compiled_probsALL',
-        help='Label to use as training target.',
+        help='Training target (default: checkpoint setting or compiled_probsALL).',
     )
     parser.add_argument(
         '--with-rt',
@@ -143,6 +149,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--train-label', default='training')
     parser.add_argument('--val-label', default='validation')
     parser.add_argument('--min-peak-matches', type=int, default=2)
+    parser.add_argument(
+        '--ionization',
+        choices=TRAIN_IONIZATION,
+        help='Ion masses and training mask (default: checkpoint setting, otherwise legacy).',
+    )
     parser.add_argument(
         '--ppm',
         type=float,
@@ -185,8 +196,8 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help='Comma-separated instrument types to encode.',
     )
-    parser.add_argument('--ce-upper-limit', type=float, default=100.0)
-    parser.add_argument('--weight-upper-limit', type=float, default=1000.0)
+    parser.add_argument('--ce-upper-limit', type=float)
+    parser.add_argument('--weight-upper-limit', type=float)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--num-workers', type=int, default=0)
     parser.add_argument(
@@ -202,7 +213,7 @@ def parse_args() -> argparse.Namespace:
         default=False,
         help='Use validation mask during validation.',
     )
-    parser.add_argument('--validation-mask-name', default='validation_mask')
+    parser.add_argument('--validation-mask-name', default='compiled_validation_maskALL')
     parser.add_argument(
         '--scheduler',
         choices=['plateau', 'none'],
@@ -314,7 +325,6 @@ def _prepare_metabolite_task(task):
         idx,
         record,
         smiles_col,
-        group_id_col,
         summary_col,
         loss_weight_col,
         metadata_key_map,
@@ -338,20 +348,14 @@ def _prepare_metabolite_task(task):
     except Exception:
         return idx, None
 
-    if group_id_col in record:
-        group_id = record.get(group_id_col)
-        if not _is_missing_value(group_id):
-            try:
-                mol.set_id(int(group_id))
-            except Exception:
-                pass
-
     summary = record.get(summary_col) if summary_col in record else None
     if summary is None:
         summary = _build_summary_from_record(record, metadata_key_map)
 
     try:
         mol.add_metadata(summary, covariate_encoder, rt_encoder)
+    except UnsupportedCategoryError as exc:
+        raise ValueError(f'CSV row index {idx!r}: {exc}') from exc
     except Exception:
         return idx, None
 
@@ -411,6 +415,27 @@ def _read_training_csv(args: argparse.Namespace) -> pd.DataFrame:
     )
     if args.max_rows:
         df = df.iloc[: args.max_rows].copy()
+    if args.datasplit_col in df:
+        if args.train_label == args.val_label:
+            raise ValueError('Training and validation labels must differ.')
+        # Exclude held-out spectra before parsing or validating their contents.
+        df = df[df[args.datasplit_col].isin([args.train_label, args.val_label])].copy()
+    if args.split_by_group and args.group_id_col in df:
+        group_ids = df[args.group_id_col]
+        if group_ids.isna().any() or group_ids.astype(str).str.strip().eq('').any():
+            raise ValueError(f'Missing group identifiers in {args.group_id_col!r}.')
+        if args.datasplit_col in df:
+            groups = df.groupby(args.group_id_col)[args.datasplit_col].nunique()
+            if (groups > 1).any():
+                raise ValueError(
+                    'A group occurs in both training and validation splits.'
+                )
+    if df.empty:
+        raise ValueError('No training or validation spectra in the selected rows.')
+    if not df.index.is_unique:
+        raise ValueError(
+            'CSV index must be unique. Use --no-index-col for row numbers.'
+        )
 
     if col not in df:
         df[col] = default
@@ -426,17 +451,19 @@ def _read_training_csv(args: argparse.Namespace) -> pd.DataFrame:
 
 
 def _match_peaks_task(task):
-    idx, metabolite, peaks, tol = task
-    if not isinstance(peaks, dict):
+    idx, metabolite, peaks, tol, ionization = task
+    if not valid_peaks(peaks):
         return idx, False
-    mz = peaks.get('mz')
-    intensity = peaks.get('intensity')
-    if mz is None or intensity is None or len(mz) == 0:
-        return idx, False
+    mz, intensity = peaks['mz'], peaks['intensity']
     try:
-        metabolite.match_fragments_to_peaks(mz, intensity, tolerance=tol)
-        return idx, True
-    except Exception:
+        metabolite.match_fragments_to_peaks(
+            mz, intensity, tolerance=tol, ionization=ionization
+        )
+        total = metabolite.compiled_countsALL.sum()
+        return idx, bool(torch.isfinite(total) and total > 0)
+    except Exception as exc:
+        if ionization != 'legacy':
+            raise ValueError(f'Could not match ions at CSV row {idx!r}: {exc}') from exc
         return idx, False
 
 
@@ -479,29 +506,27 @@ def _split_geo_data(
     split_by_group: bool,
     train_val_split: float,
     seed: int,
-    train_keys: list[int] | None = None,
-    val_keys: list[int] | None = None,
+    *,
+    split_labels=None,
+    train_label='training',
+    val_label='validation',
 ):
-    train_keys = train_keys or []
-    val_keys = val_keys or []
-    if len(geo_data) == 0:
-        return [], []
+    if split_labels is not None:
+        pairs = list(zip(geo_data, split_labels, strict=True))
+        train_data = [x for x, label in pairs if label == train_label]
+        val_data = [x for x, label in pairs if label == val_label]
+        if not train_data:
+            raise ValueError('No training spectra left in the explicit training split.')
+        return train_data, val_data
 
-    if split_by_group and hasattr(geo_data[0], 'group_id'):
-        group_ids = np.array([int(getattr(x, 'group_id')) for x in geo_data])
-        keys = np.unique(group_ids)
-        if len(train_keys) > 0 and len(val_keys) > 0:
-            train_set = set(int(x) for x in train_keys)
-            val_set = set(int(x) for x in val_keys)
-            print('Using pre-set train/validation keys')
-        else:
-            tr, va = train_test_split(
-                keys, test_size=1 - train_val_split, random_state=seed
-            )
-            train_set = set(int(x) for x in tr)
-            val_set = set(int(x) for x in va)
-        train_data = [x for x in geo_data if int(getattr(x, 'group_id')) in train_set]
-        val_data = [x for x in geo_data if int(getattr(x, 'group_id')) in val_set]
+    if split_by_group:
+        keys = np.unique([x.group_id for x in geo_data])
+        tr, va = train_test_split(
+            keys, test_size=1 - train_val_split, random_state=seed
+        )
+        train_set, val_set = set(tr), set(va)
+        train_data = [x for x in geo_data if x.group_id in train_set]
+        val_data = [x for x in geo_data if x.group_id in val_set]
         return train_data, val_data
 
     train_size = int(len(geo_data) * train_val_split)
@@ -514,58 +539,64 @@ def _split_geo_data(
     return train_data, val_data
 
 
+def _training_encoders(args, params):
+    config = dict(params)
+    categories = dict(params.get('setup_features_categorical_set', {}))
+    # Older checkpoints without explicit categories use the two-mode layout.
+    if not args.resume:
+        categories.setdefault('precursor_mode', list(DEFAULT_PRECURSOR_MODES))
+    for key, value in (
+        ('instrument', args.instruments),
+        ('precursor_mode', args.precursor_modes),
+    ):
+        if value is not None:
+            labels = [x.strip() for x in value.split(',') if x.strip()]
+            if args.resume and key in categories and labels != categories[key]:
+                raise ValueError(
+                    f'{key} categories differ from the checkpoint (including order).'
+                )
+            categories[key] = labels
+    config['setup_features_categorical_set'] = categories
+    for key in ('ce_upper_limit', 'weight_upper_limit'):
+        value = getattr(args, key)
+        if value is not None:
+            if args.resume and key in params and params[key] != value:
+                raise ValueError(f'{key} differs from the checkpoint.')
+            config[key] = value
+    return build_feature_encoders(config, check_dimensions=bool(args.resume))
+
+
 def main() -> None:
     args = parse_args()
     df = _read_training_csv(args)
+    had_validation = (
+        args.datasplit_col in df and (df[args.datasplit_col] == args.val_label).any()
+    )
+    base_params = _load_model_params(args.model_params)
+    model = None
+    if args.resume:
+        state_path = args.resume.replace('.pt', '_state.pt')
+        params_path = args.resume.replace('.pt', '_params.json')
+        if os.path.exists(state_path) and os.path.exists(params_path):
+            model = FioraModel.load_from_state_dict(args.resume)
+        else:
+            model = FioraModel.load(args.resume)
+    params = model.model_params if model is not None else base_params
+    ionization = args.ionization or params.get('ionization', 'legacy')
+    if ionization not in TRAIN_IONIZATION:
+        raise ValueError(f'Unsupported training ionization: {ionization!r}')
+    validate_fragmentation_depth(args.fragmentation_depth, ionization)
+    print('Ionization:', ionization)
     dev = _resolve_device(args.device)
     np.seterr(invalid='ignore')
     seed_everything(args.seed)
 
     df = _parse_dict_columns(df, [args.summary_col, args.peaks_col])
 
-    # Prepare encoders
-    overwrite_sets = {}
-    if args.instruments:
-        overwrite_sets['instrument'] = [
-            x.strip() for x in args.instruments.split(',') if x.strip()
-        ]
-    if args.precursor_modes:
-        overwrite_sets['precursor_mode'] = [
-            x.strip() for x in args.precursor_modes.split(',') if x.strip()
-        ]
-    if not overwrite_sets:
-        overwrite_sets = None
-
-    node_encoder = AtomFeatureEncoder(
-        feature_list=['symbol', 'num_hydrogen', 'ring_type']
+    args.y_label = args.y_label or params.get('training_label', 'compiled_probsALL')
+    node_encoder, bond_encoder, covariate_encoder, rt_encoder = _training_encoders(
+        args, params
     )
-    bond_encoder = BondFeatureEncoder(feature_list=['bond_type', 'ring_type'])
-    covariate_encoder = CovariateFeatureEncoder(
-        feature_list=[
-            'collision_energy',
-            'molecular_weight',
-            'precursor_mode',
-            'instrument',
-            'element_composition',
-        ],
-        sets_overwrite=overwrite_sets,
-    )
-    rt_encoder = CovariateFeatureEncoder(
-        feature_list=[
-            'molecular_weight',
-            'precursor_mode',
-            'instrument',
-            'element_composition',
-        ],
-        sets_overwrite=overwrite_sets,
-    )
-    covariate_encoder.normalize_features['collision_energy']['max'] = (
-        args.ce_upper_limit
-    )
-    covariate_encoder.normalize_features['molecular_weight']['max'] = (
-        args.weight_upper_limit
-    )
-    rt_encoder.normalize_features['molecular_weight']['max'] = args.weight_upper_limit
 
     metadata_key_map = {
         'name': ['Name', 'NAME', 'Title', 'TITLE'],
@@ -584,7 +615,6 @@ def main() -> None:
             idx,
             row.to_dict(),
             args.smiles_col,
-            args.group_id_col,
             args.summary_col,
             args.loss_weight_col,
             metadata_key_map,
@@ -609,6 +639,8 @@ def main() -> None:
     if invalid_rows:
         df = df.drop(index=invalid_rows)
         print(f'Dropped {len(invalid_rows)} invalid rows.')
+    if df.empty:
+        raise ValueError('No valid molecules left for training.')
 
     # Fragmentation trees
     if args.use_frag_index:
@@ -629,6 +661,7 @@ def main() -> None:
             row['Metabolite'],
             row.get(args.peaks_col),
             row[args.ppm_col],
+            ionization,
         )
         for idx, row in df.iterrows()
     )
@@ -638,7 +671,9 @@ def main() -> None:
 
     if match_invalid:
         df = df.drop(index=match_invalid)
-        print(f'Dropped {len(match_invalid)} rows with invalid peaks.')
+        print(
+            f'Dropped {len(match_invalid)} spectra with invalid peaks or no matched intensity.'
+        )
 
     df['num_peak_matches'] = df['Metabolite'].apply(
         lambda x: x.match_stats['num_peak_matches']
@@ -650,38 +685,37 @@ def main() -> None:
             f'Filtered {before - len(df)} rows with < {args.min_peak_matches} peak matches.'
         )
 
-    # Train/val split
-    train_keys = []
-    val_keys = []
-    if args.datasplit_col in df.columns:
-        df_train = df[df[args.datasplit_col].isin([args.train_label, args.val_label])]
-        if args.group_id_col in df.columns:
-            train_keys = (
-                df[df[args.datasplit_col] == args.train_label][args.group_id_col]
-                .dropna()
-                .unique()
-                .tolist()
-            )
-            val_keys = (
-                df[df[args.datasplit_col] == args.val_label][args.group_id_col]
-                .dropna()
-                .unique()
-                .tolist()
-            )
-    else:
-        df_train = df
+    if df.empty:
+        raise ValueError(
+            'No training or validation spectra left after peak matching and filtering.'
+        )
+    if had_validation and not (df[args.datasplit_col] == args.val_label).any():
+        raise ValueError(
+            'No validation spectra left after peak matching and filtering.'
+        )
 
     # Geometric data
     geo_data = []
-    for _, row in df_train.iterrows():
+    for _, row in df.iterrows():
         data = row['Metabolite'].as_geometric_data()
-        if args.group_id_col in df_train.columns:
-            try:
-                data.group_id = int(row[args.group_id_col])
-            except Exception:
-                pass
+        if args.group_id_col in df.columns:
+            # Dataset groups may span multiple molecules and are not cache IDs.
+            data.group_id = row[args.group_id_col]
         geo_data.append(data)
     print(f'Prepared training/validation with {len(geo_data)} data points')
+
+    train_data, val_data = _split_geo_data(
+        geo_data,
+        split_by_group=args.split_by_group and args.group_id_col in df.columns,
+        train_val_split=args.train_val_split,
+        seed=args.seed,
+        split_labels=df.get(args.datasplit_col),
+        train_label=args.train_label,
+        val_label=args.val_label,
+    )
+    if not train_data:
+        raise ValueError('No training spectra available.')
+    print(f'Train/validation split: {len(train_data)} / {len(val_data)}')
 
     # Model params
     default_params = {
@@ -705,7 +739,6 @@ def main() -> None:
         'ccs_supported': False,
         'version': 'x.x.x',
     }
-    base_params = _load_model_params(args.model_params)
     model_params = dict(default_params)
     model_params.update(base_params)
     model_params.update(
@@ -745,16 +778,15 @@ def main() -> None:
             # Avoid shape-mismatch in dense residual blocks when using default params.
             model_params['dense_dim'] = None
 
-    # Initialize or resume model
-    if args.resume:
-        state_path = args.resume.replace('.pt', '_state.pt')
-        params_path = args.resume.replace('.pt', '_params.json')
-        if os.path.exists(state_path) and os.path.exists(params_path):
-            model = FioraModel.load_from_state_dict(args.resume)
-        else:
-            model = FioraModel.load(args.resume)
-    else:
+    if model is None:
         model = FioraModel(model_params)
+    model.model_params['ionization'] = ionization
+    model.model_params['ce_upper_limit'] = covariate_encoder.normalize_features[
+        'collision_energy'
+    ]['max']
+    model.model_params['weight_upper_limit'] = covariate_encoder.normalize_features[
+        'molecular_weight'
+    ]['max']
 
     if (args.with_rt or args.with_ccs) and not model.model_params.get(
         'prepare_additional_layers', False
@@ -765,18 +797,6 @@ def main() -> None:
     model.model_params['training_label'] = args.y_label
 
     loss_fn, metric_dict = _choose_loss(args.loss)
-
-    split_by_group = args.split_by_group and args.group_id_col in df_train.columns
-    train_data, val_data = _split_geo_data(
-        geo_data,
-        split_by_group=split_by_group,
-        train_val_split=args.train_val_split,
-        seed=args.seed,
-        train_keys=train_keys,
-        val_keys=val_keys,
-    )
-    has_validation = len(val_data) > 0
-    print(f'Train/validation split: {len(train_data)} / {len(val_data)}')
 
     output_path = args.output
     os.makedirs(os.path.dirname(output_path) or '.', exist_ok=True)

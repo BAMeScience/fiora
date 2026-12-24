@@ -4,7 +4,11 @@ from fiora.MOL.constants import DEFAULT_DALTON
 
 
 def cosine(vec, vec_other):
-    return np.dot(vec, vec_other) / (np.linalg.norm(vec) * np.linalg.norm(vec_other))
+    # A spectrum without retained peaks must not disappear from the mean.
+    denominator = np.linalg.norm(vec) * np.linalg.norm(vec_other)
+    if denominator == 0:
+        return 0.0
+    return np.dot(vec, vec_other) / denominator
 
 
 def cosine_bias_alt(vec, vec_other, cosine_precomputed=None):
@@ -66,15 +70,12 @@ def spectral_cosine(
     np.add.at(vec_ref, bins_ref, spec_ref['intensity'])
 
     # zero out specific mz value, e.g. precursor m/z
-    if remove_mz:
-        bin = None
-        for mz in mz_map.keys():
+    if remove_mz is not None:
+        for mz, index in mz_map.items():
             if abs(remove_mz - mz) < tolerance:
-                bin = mz_map[mz]
+                vec[index] = 0
+                vec_ref[index] = 0
                 break
-        if bin:
-            vec[bin] = 0
-            vec_ref[bin] = 0
 
     if transform:
         vec = transform(vec)

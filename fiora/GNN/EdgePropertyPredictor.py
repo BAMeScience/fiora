@@ -78,7 +78,6 @@ class EdgePropertyPredictor(torch.nn.Module):
     def concat_node_pairs(self, X, batch):
         """
         Concatenates node pairs and optionally adds subgraph features, including element composition.
-        This version includes debug messages to trace tensor shapes.
         """
 
         src, dst = batch['edge_index']
@@ -94,44 +93,20 @@ class EdgePropertyPredictor(torch.nn.Module):
             num_edges = batch.edge_index.size(1)
             edge_batch_map = batch.batch[batch.edge_index[0]]
 
-            left_indices = batch.subgraph_idx_left + batch.ptr[
-                edge_batch_map
-            ].unsqueeze(1)
-            right_indices = batch.subgraph_idx_right + batch.ptr[
-                edge_batch_map
-            ].unsqueeze(1)
+            offsets = batch.ptr[edge_batch_map]
 
-            left_batch_vec = torch.arange(num_edges, device=X.device).repeat_interleave(
-                left_indices.size(1)
-            )
-            right_batch_vec = torch.arange(
-                num_edges, device=X.device
-            ).repeat_interleave(right_indices.size(1))
+            def pool_fragment(indices):
+                # Offset only real nodes: -1 + offset points into the previous graph.
+                edges, slots = (indices >= 0).nonzero(as_tuple=True)
+                nodes = indices[edges, slots] + offsets[edges]
+                return self.pooling_func(X[nodes], edges, size=num_edges)
 
-            left_flat = left_indices.flatten()
-            right_flat = right_indices.flatten()
-            left_mask = left_flat != -1
-            right_mask = right_flat != -1
-
-            pooled_left = torch.zeros(num_edges, X.size(1), device=X.device)
-            pooled_right = torch.zeros(num_edges, X.size(1), device=X.device)
-
-            if left_mask.any():
-                pooled_left = self.pooling_func(
-                    X[left_flat[left_mask]], left_batch_vec[left_mask], size=num_edges
-                )
-            if right_mask.any():
-                pooled_right = self.pooling_func(
-                    X[right_flat[right_mask]],
-                    right_batch_vec[right_mask],
-                    size=num_edges,
-                )
-
+            pooled_left = pool_fragment(batch.subgraph_idx_left)
+            pooled_right = pool_fragment(batch.subgraph_idx_right)
             subgraph_features = torch.cat([pooled_left, pooled_right], dim=1)
             # 3. Final Concatenation with Subgraph Features
             edge_elem_comp = batch['edge_elem_comp']
 
-            # This is the likely point of failure
             node_pairs = torch.cat(
                 [node_pairs, subgraph_features, edge_elem_comp], dim=1
             )

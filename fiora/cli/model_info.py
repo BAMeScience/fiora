@@ -44,6 +44,7 @@ def _print_main_params(params: dict) -> None:
         'version_number',
         'param_tag',
         'training_label',
+        'ionization',
         'gnn_type',
         'depth',
         'hidden_dimension',

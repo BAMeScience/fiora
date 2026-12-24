@@ -25,6 +25,7 @@ from fiora.MOL.constants import (
     ORDERED_ELEMENT_LIST_WITH_HYDROGEN,
 )
 from fiora.MOL.FragmentationTree import FragmentationTree
+from fiora.MOL.ionization import precursor_mz, validate_fragmentation_depth
 from fiora.MOL.mol_graph import (
     get_adjacency_matrix,
     get_edges,
@@ -110,7 +111,9 @@ class Metabolite:
     def set_loss_weight(self, weight):
         self.loss_weight = weight
 
-    def get_theoretical_precursor_mz(self, ion_type: str = None):
+    def get_theoretical_precursor_mz(
+        self, ion_type: str = None, *, ionization='legacy'
+    ):
         if ion_type is None:
             if hasattr(self, 'metadata') and 'precursor_mode' in self.metadata:
                 ion_type = self.metadata['precursor_mode']
@@ -118,7 +121,9 @@ class Metabolite:
                 raise ValueError(
                     'Ion type is not specified and no precursor_mode found in metadata.'
                 )
-        return self.ExactMolWeight + ADDUCT_WEIGHTS[ion_type]
+        if ionization == 'legacy':
+            return self.ExactMolWeight + ADDUCT_WEIGHTS[ion_type]
+        return precursor_mz(self.MOL, ion_type, ionization)
 
     def get_morganFinger(self):
         return self.morganFinger
@@ -450,6 +455,21 @@ class Metabolite:
             # Store the element composition for the edge
             self.subgraph_elem_comp[i, :] = edge_elem_comp
 
+    def ion_mask(self):
+        """One row per directed edge, with the source fragment's channels first."""
+        validate_fragmentation_depth(self.fragmentation_tree.depth, 'masked')
+        empty = (False,) * (2 * len(DEFAULT_MODE_MAP))
+        rows = []
+        for u, v in self.edges_as_tuples:
+            pair = self.fragmentation_tree.edge_map.get((min(u, v), max(u, v)))
+            if not pair:
+                rows.append(empty)
+                continue
+            left = pair['left'].ion_reference.mask()
+            right = pair['right'].ion_reference.mask()
+            rows.append(left + right if u < v else right + left)
+        return torch.tensor(rows, dtype=torch.bool).reshape(-1, len(empty))
+
     @staticmethod
     def _edge_count_cols(mode_map, mode_count, ion_mode, break_side):
         base_col = mode_map[ion_mode]
@@ -464,9 +484,21 @@ class Metabolite:
         mode_map_override=None,
         tolerance=DEFAULT_PPM,
         match_stats_only: bool = False,
+        *,
+        ionization='legacy',
+        precursor_mode=None,
     ):
+        options = {}
+        if ionization != 'legacy':
+            if mode_map_override and mode_map_override != DEFAULT_MODE_MAP:
+                raise ValueError(
+                    'Charge-aware matching requires the default hydrogen channels.'
+                )
+            if precursor_mode is None:
+                precursor_mode = self.metadata['precursor_mode']
+            options = dict(precursor_mode=precursor_mode, ionization=ionization)
         self.peak_matches = self.fragmentation_tree.match_peak_list(
-            mz_fragments, int_list, tolerance=tolerance
+            mz_fragments, int_list, tolerance=tolerance, **options
         )
         self.edge_breaks = [
             frag.edges
@@ -555,8 +587,12 @@ class Metabolite:
                 .nonzero()
                 .squeeze()
             )
+            # The output channel encodes the H shift, not the measured polarity.
+            channel = values['ion_mode']
+            if ionization != 'legacy':
+                channel = channel[:-1] + '+'
             forward_col, backward_col = get_edge_count_cols(
-                mode_map, mode_count, values['ion_mode'], values['break_side']
+                mode_map, mode_count, channel, values['break_side']
             )
             self.edge_count_matrix[forward_idx, forward_col] += values['intensity']
             self.edge_count_matrix[backward_idx, backward_col] += values['intensity']
@@ -574,14 +610,16 @@ class Metabolite:
                 self.precursor_count.unsqueeze(dim=-1),
             ]
         )
+        total = self.compiled_countsALL.sum()
         self.compiled_probsALL = (
-            2 * self.compiled_countsALL / torch.sum(self.compiled_countsALL)
+            2 * self.compiled_countsALL / (total if total > 0 else 1)
         )
 
         # SQRT transformation
         self.compiled_countsSQRT = torch.sqrt(self.compiled_countsALL)
+        sqrt_total = self.compiled_countsSQRT.sum()
         self.compiled_probsSQRT = (
-            2 * self.compiled_countsSQRT / torch.sum(self.compiled_countsSQRT)
+            2 * self.compiled_countsSQRT / (sqrt_total if sqrt_total > 0 else 1)
         )
 
         # MASKS
@@ -595,28 +633,39 @@ class Metabolite:
             ],
             dim=-1,
         )
+        self.edge_ion_mask = self.ion_mask() if ionization == 'masked' else None
+        if self.edge_ion_mask is not None:
+            self.compiled_validation_maskALL[:-2] &= self.edge_ion_mask.flatten()
         # self.compiled_forward_mask = torch.cat([self.edge_forward_direction.squeeze(), torch.tensor([True, False], dtype=bool)], dim=-1)
 
         # Track additional statistics
         max_intensity = max(int_list)
         intensity_filter_threshold = 0.01
+        total_intensity = sum(int_list)
+        fragment_intensity = total_intensity - self.precursor_count.item()
         self.match_stats = {
             'counts': self.compiled_countsALL.sum().tolist()
             / 2.0,  # self.compiled_counts.sum().tolist() / 2.0,
-            'ms_all_counts': sum(int_list),
-            'coverage': (self.compiled_countsALL.sum().tolist() / 2.0) / sum(int_list),
+            'ms_all_counts': total_intensity,
+            'coverage': (self.compiled_countsALL.sum().tolist() / 2.0) / total_intensity
+            if total_intensity > 0
+            else 0.0,
             'coverage_wo_prec': (self.edge_break_count.sum().tolist() / 2.0)
-            / (sum(int_list) - self.precursor_count.tolist()),
+            / fragment_intensity
+            if fragment_intensity > 0
+            else 0.0,
             'precursor_prob': self.precursor_count.tolist()
             / (self.compiled_countsALL.sum().tolist() / 2.0)
             if (self.compiled_countsALL.sum().tolist() / 2.0) > 0
             else 0.0,
-            'precursor_raw_prob': self.precursor_count.tolist() / sum(int_list),
+            'precursor_raw_prob': self.precursor_count.tolist() / total_intensity
+            if total_intensity > 0
+            else 0.0,
             'num_peaks': len(mz_fragments),
             'num_peak_matches': len(self.peak_matches),
             'percent_peak_matches': len(self.peak_matches) / len(mz_fragments),
             'num_peaks_filtered': sum(
-                [(i / max_intensity) > intensity_filter_threshold for i in int_list]
+                i > max_intensity * intensity_filter_threshold for i in int_list
             ),
             'num_peak_matches_filtered': sum(
                 [
@@ -690,6 +739,7 @@ class Metabolite:
             'compiled_countsSQRT',
             'compiled_probsSQRT',
             'compiled_validation_maskALL',
+            'edge_ion_mask',
             'edge_breaks',
             'edge_intensities',
             'setup_features',
@@ -704,13 +754,14 @@ class Metabolite:
             if hasattr(self, attr):
                 delattr(self, attr)
 
-    def as_geometric_data(self, with_labels=True):
+    def as_geometric_data(self, with_labels=True, *, masked=False):
         if with_labels:
             return Data(
                 x=self.node_features,
                 edge_index=self.edges.t().contiguous(),
                 edge_type=self.edge_bond_types,
                 edge_attr=self.bond_features,
+                edge_ion_mask=getattr(self, 'edge_ion_mask', None),
                 edge_elem_comp=self.subgraph_elem_comp,
                 subgraph_idx_left=self.subgraph_idx_left,
                 subgraph_idx_right=self.subgraph_idx_right,
@@ -751,6 +802,7 @@ class Metabolite:
         else:
             return Data(
                 x=self.node_features,
+                edge_ion_mask=self.ion_mask() if masked else None,
                 edge_index=self.edges.t().contiguous(),
                 edge_type=self.edge_bond_types,
                 edge_attr=self.bond_features,

@@ -9,22 +9,21 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from rdkit import Chem, RDLogger
-from rdkit.Chem import Descriptors
+from rdkit import RDLogger
 from sklearn.model_selection import train_test_split
 
-from fiora.GNN.CovariateFeatureEncoder import CovariateFeatureEncoder
 from fiora.IO import mgfReader
 from fiora.IO.LibraryLoader import LibraryLoader
 from fiora.MOL import constants as mol_constants
+from fiora.MOL.ionization import TRAIN_IONIZATION
 from fiora.MOL.Metabolite import Metabolite
 from fiora.MOL.MetaboliteIndex import MetaboliteIndex
+from fiora.MS.ms_utility import valid_peaks
 
 RDLogger.DisableLog('rdApp.*')
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_OUTPUT = BASE_DIR / 'library.csv'
-DEFAULT_ALLOWED_PRECURSOR_MODES = ['[M+H]+', '[M-H]-', '[M]+', '[M]-']
 DEFAULT_SPECTYPES = ['SINGLE_BEST_SCAN', 'SAME_ENERGY', 'SINGLE_SCAN']
 
 
@@ -253,11 +252,17 @@ def main() -> None:
         help='Comma-separated list of spectypes to keep.',
     )
     parser.add_argument('--ppm-num', type=int, default=10)
+    parser.add_argument(
+        '--ionization',
+        choices=TRAIN_IONIZATION,
+        default='legacy',
+        help='Ion masses and hydrogen constraints for peak-match quality filters.',
+    )
     parser.add_argument('--ce-upper-limit', type=float, default=100.0)
     parser.add_argument('--weight-upper-limit', type=float, default=1000.0)
     parser.add_argument(
         '--allowed-precursor-modes',
-        default=','.join(DEFAULT_ALLOWED_PRECURSOR_MODES),
+        default=','.join(mol_constants.DEFAULT_PRECURSOR_MODES),
         help='Comma-separated precursor modes to keep.',
     )
     parser.add_argument(
@@ -318,10 +323,16 @@ def main() -> None:
             args.verbose,
         )
 
-    df['peaks'] = df['peaks'].apply(lambda p: p if isinstance(p, dict) else None)
     before = len(df)
-    df = df[df['peaks'].notna()].copy()
+    df = df[df['peaks'].apply(valid_peaks)].copy()
     _log(f'Rows with valid peaks: {len(df)}/{before}', args.verbose)
+
+    allowed_precursors = [
+        x.strip() for x in args.allowed_precursor_modes.split(',') if x.strip()
+    ]
+    if args.ionization != 'legacy':
+        # Non-hydrogen adducts must not reach the charge-aware matcher.
+        df = df[df['ADDUCT'].isin(allowed_precursors)].copy()
 
     tolerance = args.ppm_num * mol_constants.PPM
     df['PPM_num'] = args.ppm_num
@@ -348,15 +359,6 @@ def main() -> None:
     mindex = MetaboliteIndex()
     _log('Indexing metabolites and creating fragmentation trees...', args.verbose)
     mindex.index_metabolites(df['Metabolite'])
-    h_plus = Chem.MolFromSmiles('[H+]')
-    mol_constants.ADDUCT_WEIGHTS.update(
-        {
-            '[M+2H]-': Descriptors.ExactMolWt(h_plus)
-            + 1 * Descriptors.ExactMolWt(Chem.MolFromSmiles('[H]')),
-            '[M+3H]-': Descriptors.ExactMolWt(h_plus)
-            + 2 * Descriptors.ExactMolWt(Chem.MolFromSmiles('[H]')),
-        }
-    )
     mindex.create_fragmentation_trees()
     mindex.add_fragmentation_trees_to_metabolite_list(
         df['Metabolite'], graph_mismatch_policy='recompute'
@@ -366,8 +368,8 @@ def main() -> None:
     df = _reweight_groups(df)
 
     _log('Matching fragments to peaks...', args.verbose)
-    for metabolite, peaks in _iter_progress(
-        zip(df['Metabolite'], df['peaks']),
+    for metabolite, peaks, adduct in _iter_progress(
+        zip(df['Metabolite'], df['peaks'], df['ADDUCT']),
         total=len(df),
         desc='Match fragments',
         enabled=args.progress,
@@ -377,6 +379,8 @@ def main() -> None:
             peaks['intensity'],
             tolerance=tolerance,
             match_stats_only=True,
+            precursor_mode=adduct,
+            ionization=args.ionization,
         )
 
     df['PEPMASS'] = pd.to_numeric(df['PEPMASS'], errors='coerce')
@@ -396,34 +400,13 @@ def main() -> None:
         'ce_steps': 'CE_steps',
     }
 
-    setup_encoder = CovariateFeatureEncoder(
-        feature_list=[
-            'collision_energy',
-            'molecular_weight',
-            'precursor_mode',
-            'instrument',
-        ]
-    )
-    rt_encoder = CovariateFeatureEncoder(
-        feature_list=['molecular_weight', 'precursor_mode', 'instrument']
-    )
-    setup_encoder.normalize_features['collision_energy']['max'] = args.ce_upper_limit
-    setup_encoder.normalize_features['molecular_weight']['max'] = (
-        args.weight_upper_limit
-    )
-    rt_encoder.normalize_features['molecular_weight']['max'] = args.weight_upper_limit
-
+    # Keep metadata cleanup independent of the model's precursor categories.
     df['summary'] = df.apply(
         lambda x: {key: x[name] for key, name in metadata_key_map.items()}, axis=1
     )
-    df.apply(
-        lambda x: x['Metabolite'].add_metadata(x['summary'], setup_encoder, rt_encoder),
-        axis=1,
-    )
+    for metabolite, summary in zip(df['Metabolite'], df['summary'], strict=True):
+        metabolite.add_metadata(summary)
 
-    allowed_precursors = [
-        x.strip() for x in args.allowed_precursor_modes.split(',') if x.strip()
-    ]
     before = len(df)
     df = df[df['ADDUCT'].isin(allowed_precursors)]
     _log(

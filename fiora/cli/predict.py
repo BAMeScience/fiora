@@ -10,10 +10,9 @@ from rdkit import RDLogger
 
 import fiora.IO.mgfWriter as mgfWriter
 import fiora.IO.mspWriter as mspWriter
-from fiora.GNN.AtomFeatureEncoder import AtomFeatureEncoder
-from fiora.GNN.BondFeatureEncoder import BondFeatureEncoder
-from fiora.GNN.CovariateFeatureEncoder import CovariateFeatureEncoder
+from fiora.GNN.encoders import build_feature_encoders
 from fiora.GNN.FioraModel import FioraModel
+from fiora.MOL.ionization import IONIZATION
 from fiora.MOL.Metabolite import Metabolite
 from fiora.MS.SimulationFramework import SimulationFramework
 
@@ -59,6 +58,11 @@ def parse_args() -> argparse.Namespace:
         help='Device to the model. For example cuda:0 for GPU number 0.',
         type=str,
         default='cpu',
+    )
+    parser.add_argument(
+        '--ionization',
+        choices=IONIZATION,
+        help='Override the checkpoint ionization policy (older checkpoints: legacy).',
     )
     parser.add_argument(
         '--min_prob',
@@ -138,44 +142,9 @@ def safe_metabolite_creation(smiles):
 
 
 def build_metabolites(df: pd.DataFrame, model_params: dict):
-    # Set feature encoder up
-    ce_upper_limit = 100.0
-    weight_upper_limit = 1000.0
-
-    model_setup_feature_sets = None
-    if 'setup_features_categorical_set' in model_params.keys():
-        model_setup_feature_sets = model_params['setup_features_categorical_set']
-
-    node_encoder = AtomFeatureEncoder(
-        feature_list=['symbol', 'num_hydrogen', 'ring_type']
+    node_encoder, bond_encoder, setup_encoder, rt_encoder = build_feature_encoders(
+        model_params
     )
-    bond_encoder = BondFeatureEncoder(feature_list=['bond_type', 'ring_type'])
-    if model_params['version_number'] == '0.1.0':
-        covariate_features = [
-            'collision_energy',
-            'molecular_weight',
-            'precursor_mode',
-            'instrument',
-        ]
-    else:
-        covariate_features = [
-            'collision_energy',
-            'molecular_weight',
-            'precursor_mode',
-            'instrument',
-            'element_composition',
-        ]
-    setup_encoder = CovariateFeatureEncoder(
-        feature_list=covariate_features, sets_overwrite=model_setup_feature_sets
-    )
-    rt_encoder = CovariateFeatureEncoder(
-        feature_list=['molecular_weight', 'precursor_mode', 'instrument'],
-        sets_overwrite=model_setup_feature_sets,
-    )
-
-    setup_encoder.normalize_features['collision_energy']['max'] = ce_upper_limit
-    setup_encoder.normalize_features['molecular_weight']['max'] = weight_upper_limit
-    rt_encoder.normalize_features['molecular_weight']['max'] = weight_upper_limit
 
     # Convert SMILES to Metabolites and create structure graphs and fragmentation trees
     df['Metabolite'] = df['SMILES'].apply(safe_metabolite_creation)
@@ -205,7 +174,9 @@ def prepare_output(args, df, model):
     df['peaks'] = df['sim_peaks']
     df['Formula'] = df['Metabolite'].apply(lambda x: x.Formula)
     df['Precursor_MZ'] = df['Metabolite'].apply(
-        lambda x: x.get_theoretical_precursor_mz(ion_type=x.metadata['precursor_mode'])
+        lambda x: x.get_theoretical_precursor_mz(
+            ionization=model.model_params.get('ionization', 'legacy')
+        )
     )
 
     # Rename certain columns
@@ -327,6 +298,8 @@ def main() -> None:
             f'Error: Failed loading from model from state dict. Caused by: {exc}.'
         )
 
+    if args.ionization:
+        model.model_params['ionization'] = args.ionization
     print_model_messages(model.model_params)
     args = update_args_with_model_params(args, model.model_params)
 

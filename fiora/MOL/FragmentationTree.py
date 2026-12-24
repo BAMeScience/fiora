@@ -1,10 +1,17 @@
 import math
+from functools import cached_property
 
 from rdkit import Chem
-from rdkit.Chem import AllChem
+from rdkit.Chem import AllChem, Descriptors
 from treelib import Tree
 
 import fiora.MOL.constants as constants
+from fiora.MOL.ionization import (
+    IonReference,
+    fragment_mode,
+    precursor_mz,
+    validate_fragmentation_depth,
+)
 from fiora.MOL.mol_graph import get_adjacency_matrix, get_edges, mol_to_graph
 from fiora.MS.ms_utility import do_mz_values_match
 
@@ -43,7 +50,7 @@ class Fragment:
         # __init__
         self.MOL = mol
         self.smiles = Chem.MolToSmiles(mol)
-        self.neutral_mass = Chem.Descriptors.ExactMolWt(mol)
+        self.neutral_mass = Descriptors.ExactMolWt(mol)
 
         self.modes = constants.DEFAULT_MODES
         self.mz = {
@@ -77,10 +84,34 @@ class Fragment:
     def num_of_edges(self):
         return len(self.edges)
 
-    def match_peak(self, mz, tolerance=None):
-        for mode in self.modes:
-            if do_mz_values_match(mz, self.mz[mode], tolerance=tolerance):
-                return True, (mode, self.mz[mode])
+    @cached_property
+    def ion_reference(self):
+        return IonReference.from_mol(self.MOL)
+
+    def ion_candidates(self, precursor_mode, ionization, channels=None):
+        """Yield (model channel, ion label, m/z) without mutating a shared tree."""
+        for channel in self.modes if channels is None else channels:
+            if ionization == 'legacy':
+                label = (
+                    channel
+                    if precursor_mode == '[M+H]+'
+                    else channel.replace(']+', ']-')
+                )
+                yield channel, label, self.mz[channel]
+                continue
+            mode = fragment_mode(channel, precursor_mode)
+            if ionization in ('filtered', 'masked') and not self.ion_reference.allows(
+                mode
+            ):
+                continue
+            yield channel, mode, self.ion_reference.mz(mode)
+
+    def match_peak(self, mz, tolerance=None, candidates=None):
+        if candidates is None:
+            candidates = ((mode, self.mz[mode]) for mode in self.modes)
+        for mode, mass in candidates:
+            if do_mz_values_match(mz, mass, tolerance=tolerance):
+                return True, (mode, mass)
         return False, None
 
     def set_modes(self, modes):
@@ -141,6 +172,8 @@ class FragmentationTree:
     def build_fragmentation_tree(
         self, mol, edge_indices, depth=2, parent_tree=None, parent_id=None
     ):
+        if parent_tree is None:
+            self.depth = depth
         self.fragmentation_tree = Tree(tree=parent_tree)
         root_fragment = Fragment(mol)
         root_fragment.set_ID(self.fragmentation_tree.size())
@@ -235,17 +268,44 @@ class FragmentationTree:
                 return f
         return None
 
-    def match_peak_list(self, mz_list, int_list=None, tolerance=None):
+    def match_peak_list(
+        self,
+        mz_list,
+        int_list=None,
+        tolerance=None,
+        *,
+        precursor_mode=None,
+        ionization='legacy',
+    ):
+        if ionization != 'legacy':
+            validate_fragmentation_depth(self.depth, ionization)
         fragments = self.get_all_fragments()
+        # Only the specified precursor ion can contribute to the precursor target.
+        candidates = []
+        for frag in fragments:
+            if ionization != 'legacy' and frag.edges == [None]:
+                masses = [
+                    (precursor_mode, precursor_mz(frag.MOL, precursor_mode, ionization))
+                ]
+            else:
+                masses = [
+                    (channel if ionization == 'legacy' else label, mass)
+                    for channel, label, mass in frag.ion_candidates(
+                        precursor_mode, ionization
+                    )
+                ]
+            candidates.append((frag, masses))
         matches = {}
-        if not int_list:
+        if int_list is None:
             int_list = [0] * len(mz_list)
 
         # Compare mz list to all fragments
         for i, mz in enumerate(mz_list):
             was_peak_matched_already = False
-            for frag in fragments:
-                does_match, frag_ion = frag.match_peak(mz, tolerance=tolerance)
+            for frag, masses in candidates:
+                does_match, frag_ion = frag.match_peak(
+                    mz, tolerance=tolerance, candidates=masses
+                )
                 if does_match:
                     if was_peak_matched_already:
                         matches[mz]['fragments'] += [
@@ -254,7 +314,7 @@ class FragmentationTree:
                         matches[mz]['ion_modes'] += [frag_ion]
                     else:
                         matches[mz] = {
-                            'intensity': int_list[i] if int_list else None,
+                            'intensity': int_list[i],
                             'fragments': [
                                 frag
                             ],  # Report fragment for each edge leading to it
@@ -262,27 +322,11 @@ class FragmentationTree:
                         }
                     was_peak_matched_already = True
 
-        # Normalize intensity values
-        # if sum_matched == 0:
-        #     return matches
-
-        sum_intensity = sum(
-            [m['intensity'] for mz, m in matches.items() if m['intensity'] is not None]
-        )
-        if sum_intensity > 0:
-            for mz, match in matches.items():
-                int_value = match['intensity']
-                match['relative_intensity'] = (
-                    int_value / sum_intensity
-                )  # only considered matched peaks
-
-        # for mz in matches.keys():
-        #     int_value = matches[mz]['intensity']
-        #     matches[mz]['relative_intensity'] = int_value / sum_matched # only considered matched peaks
-        #     matches[mz]['relative_sqrt_intensity'] = np.sqrt(int_value)  / sum_of_sqrt
-        #     matches[mz]['relative_intensity_wo_precursor'] = int_value / sum_match_no_precursor if sum_match_no_precursor > 0 else 0.0 # only considered matched peaks
-        #     matches[mz]['total_relative_intensity'] = int_value / sum_total
-
+        sum_intensity = sum(match['intensity'] for match in matches.values())
+        for match in matches.values():
+            match['relative_intensity'] = (
+                match['intensity'] / sum_intensity if sum_intensity > 0 else 0.0
+            )
         return matches
 
     """

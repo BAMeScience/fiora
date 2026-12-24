@@ -1,10 +1,30 @@
 # from modules.MOL.FragmentationTree import FragmentationTree
 import copy
+import math
 from typing import Literal
 
 import numpy as np
 
 from fiora.MOL.constants import DEFAULT_PPM, MIN_ABS_TOLERANCE, PPM
+
+
+def valid_peaks(peaks):
+    """Check a parsed library spectrum before matching it to fragments."""
+    if not isinstance(peaks, dict):
+        return False
+    mz, intensity = peaks.get('mz'), peaks.get('intensity')
+    if not isinstance(mz, (list, tuple)) or not isinstance(intensity, (list, tuple)):
+        return False
+    if not mz or len(mz) != len(intensity):
+        return False
+    try:
+        return (
+            all(math.isfinite(x) and x > 0 for x in mz)
+            and all(math.isfinite(x) and x >= 0 for x in intensity)
+            and 0 < sum(intensity) < math.inf
+        )
+    except (TypeError, OverflowError):
+        return False
 
 
 def do_mz_values_match(

@@ -174,6 +174,13 @@ class FioraModel(torch.nn.Module):
     """
 
     def _compile_output(self, edge_values, graph_values, batch) -> torch.tensor:
+        if self.model_params.get('ionization') == 'masked':
+            mask = getattr(batch, 'edge_ion_mask', None)
+            if mask is None or mask.shape != edge_values.shape:
+                raise ValueError(
+                    'Masked ionization requires an edge_ion_mask matching the edge logits.'
+                )
+            edge_values = edge_values.masked_fill(~mask, -torch.inf)
         output = torch.zeros(
             edge_values.shape[0] * edge_values.shape[1] + graph_values.shape[0] * 2,
             device=edge_values.device,

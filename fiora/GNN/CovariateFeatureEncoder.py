@@ -3,6 +3,10 @@ import torch
 from fiora.MOL.constants import ORDERED_ELEMENT_LIST_WITH_HYDROGEN
 
 
+class UnsupportedCategoryError(ValueError):
+    """A categorical feature has no slot for this value in the model."""
+
+
 class CovariateFeatureEncoder:
     def __init__(
         self,
@@ -44,9 +48,14 @@ class CovariateFeatureEncoder:
             'instrument'
         ]  # Reduced features may have additional values that will be encoded with another bit (representing OTHERS)
         self.one_hot_mapper = {}
+        self.other_index = {}
         for feature in self.feature_list:
             if feature in self.categorical_sets.keys():
                 variables = self.categorical_sets[feature]
+                if not variables or len(variables) != len(set(variables)):
+                    raise ValueError(
+                        f'{feature} categories must be nonempty and unique.'
+                    )
                 self.one_hot_mapper[feature] = dict(
                     zip(
                         variables,
@@ -55,6 +64,7 @@ class CovariateFeatureEncoder:
                 )
                 self.encoding_dim += len(variables)
                 if feature in self.reduced_categorical_features:
+                    self.other_index[feature] = self.encoding_dim
                     self.encoding_dim += 1
             if feature in self.continuous_set:
                 self.one_hot_mapper[feature] = self.encoding_dim
@@ -74,16 +84,15 @@ class CovariateFeatureEncoder:
         for feature in self.feature_list:
             if feature in self.categorical_sets.keys():
                 value = metadata[feature]
-                if value in self.categorical_sets[feature]:
-                    feature_matrix[:, self.one_hot_mapper[feature][value]] = 1.0
-                else:
-                    feature_matrix[
-                        :,
-                        self.one_hot_mapper[feature][
-                            list(self.categorical_sets[feature])[-1]
-                        ]
-                        + 1,
-                    ] = 1.0
+                index = self.one_hot_mapper[feature].get(
+                    value, self.other_index.get(feature)
+                )
+                if index is None:
+                    raise UnsupportedCategoryError(
+                        f'Unsupported {feature} {value!r}. '
+                        f'Configured categories: {self.categorical_sets[feature]}.'
+                    )
+                feature_matrix[:, index] = 1.0
 
             elif feature in self.continuous_set:
                 value = metadata[feature]
