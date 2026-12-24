@@ -14,6 +14,10 @@ TRAIN_IONIZATION = ('legacy', 'charge', 'masked')
 IONIZATION = (*TRAIN_IONIZATION, 'filtered')
 
 
+class InsufficientHydrogenError(ValueError):
+    """The requested precursor would lose more hydrogens than the molecule has."""
+
+
 def validate_fragmentation_depth(depth: int, ionization: str) -> None:
     if depth < 1:
         raise ValueError('Fragmentation depth must be positive.')
@@ -80,5 +84,5 @@ def precursor_mz(mol, mode: str, ionization: str) -> float:
         )
     reference = IonReference.from_mol(mol)
     if ionization in ('filtered', 'masked') and not reference.allows(mode):
-        raise ValueError(f'Insufficient hydrogen for precursor {mode}')
+        raise InsufficientHydrogenError(f'Insufficient hydrogen for precursor {mode}')
     return reference.mz(mode)

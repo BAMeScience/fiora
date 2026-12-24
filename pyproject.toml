@@ -23,6 +23,7 @@ dependencies = [
   "lightning-fabric>=2.6,<2.7",
   "torch_geometric>=2.6,<2.7",
   "torchmetrics",
+  "tqdm",
   "dill",
   "rdkit",
   "regex",

@@ -35,8 +35,9 @@ class Fragment:
                 else 'unidentified'
             )
             if break_side == 'unidentified':
-                print('ERROR', edge, subgraph, Chem.MolToSmiles(mol))
-                raise ValueError('Unidentified edge in fragment')
+                raise ValueError(
+                    f'Unidentified edge {edge} in fragment {Chem.MolToSmiles(mol)}'
+                )
             self.break_sides = [break_side]
             self.subgraphs = [subgraph]
         else:

@@ -347,10 +347,7 @@ class Metabolite:
             self.ccs_mask = torch.tensor([0], dtype=torch.bool).unsqueeze(dim=-1)
 
     def is_single_connected_structure(self):
-        fragments = Chem.GetMolFrags(self.MOL, asMols=True)
-        if len(fragments) == 1:
-            return True
-        return False
+        return len(Chem.GetMolFrags(self.MOL)) == 1
 
     def fragment_MOL(self, depth=1):
         self.fragmentation_tree = FragmentationTree(self.MOL)

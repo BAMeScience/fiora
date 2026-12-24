@@ -5,7 +5,12 @@ from typing import Literal
 
 import numpy as np
 
-from fiora.MOL.constants import DEFAULT_PPM, MIN_ABS_TOLERANCE, PPM
+from fiora.MOL.constants import (
+    DEFAULT_PPM,
+    MASS_EQUALITY_ABS_TOLERANCE,
+    MIN_ABS_TOLERANCE,
+    PPM,
+)
 
 
 def valid_peaks(peaks):
@@ -74,6 +79,41 @@ def normalize_spectrum(spec, type: Literal['max_intensity', 'norm'] = 'norm'):
         )
     else:
         raise ValueError('Unknown type of normalization')
+
+
+def merge_duplicate_peaks(spectrum: dict) -> tuple[dict, list[tuple[float, int]]]:
+    """Sum coincident predicted peaks and report additional SMILES per m/z.
+
+    Work on final intensities, after thresholding and any model-specific transform.
+    Keep the strongest annotation and its m/z; ties retain the first in mass order.
+    """
+    peaks = sorted(
+        zip(spectrum['mz'], spectrum['intensity'], spectrum['annotation'], strict=True),
+        key=lambda peak: peak[0],
+        reverse=True,
+    )
+    merged = {'mz': [], 'intensity': [], 'annotation': []}
+    alternatives = []
+    start = 0
+    while start < len(peaks):
+        end = start + 1
+        # Compare with the first mass so a chain of near matches cannot widen the bin.
+        while (
+            end < len(peaks)
+            and peaks[start][0] - peaks[end][0] <= MASS_EQUALITY_ABS_TOLERANCE
+        ):
+            end += 1
+        group = peaks[start:end]
+        mz, _, annotation = max(group, key=lambda peak: peak[1])
+        merged['mz'].append(mz)
+        merged['intensity'].append(math.fsum(peak[1] for peak in group))
+        merged['annotation'].append(annotation)
+        if len(group) > 1:
+            smiles = {peak[2].rsplit('//', 1)[0] for peak in group}
+            if len(smiles) > 1:
+                alternatives.append((mz, len(smiles) - 1))
+        start = end
+    return merged, alternatives
 
 
 def merge_annotated_spectrum(spec1, spec2):

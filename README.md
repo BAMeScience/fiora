@@ -80,6 +80,16 @@ Run the fiora-predict from within this directory
 
 By default, an open-source model is selected automatically, and predictions typically complete within a few seconds. For faster performance, specify a GPU device using the `--dev` option (e.g., `--dev cuda:0`). The output file (e.g., examples/example_spec.mgf) can be compared with the [expected results](examples/expected_output.mgf) to verify model accuracy. This verification is automatically performed by running pytest (as described above).
 
+FIORA skips invalid or disconnected structures, invalid collision energies
+and, in `filtered` or `masked` mode, precursors with insufficient hydrogen.
+Use `--error-smiles errors.csv` to save rejected rows with reasons.
+`--progress` shows preparation and prediction progress; `--quiet` (`--no-verbose`)
+hides status messages and progress bars.
+
+`--merge-peaks` sums exported intensities at the same m/z (within `1e-9` Da).
+With `--annotation`, the strongest peak supplies the label. The spectrum
+comment lists the number of additional SMILES per merged m/z.
+
 ### Ion masses and hydrogen losses
 
 `--ionization` overrides the checkpoint setting. New training runs and older

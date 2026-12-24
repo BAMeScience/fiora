@@ -1,19 +1,23 @@
 #! /usr/bin/env python
 import argparse
 import importlib.resources as resources
+import math
 import warnings
+from pathlib import Path
 
 warnings.filterwarnings('ignore', category=SyntaxWarning)
 
 import pandas as pd
 from rdkit import RDLogger
+from tqdm.auto import tqdm
 
 import fiora.IO.mgfWriter as mgfWriter
 import fiora.IO.mspWriter as mspWriter
 from fiora.GNN.encoders import build_feature_encoders
 from fiora.GNN.FioraModel import FioraModel
-from fiora.MOL.ionization import IONIZATION
+from fiora.MOL.ionization import IONIZATION, InsufficientHydrogenError
 from fiora.MOL.Metabolite import Metabolite
+from fiora.MS.ms_utility import merge_duplicate_peaks
 from fiora.MS.SimulationFramework import SimulationFramework
 
 RDLogger.DisableLog('rdApp.*')
@@ -90,29 +94,71 @@ def parse_args() -> argparse.Namespace:
         default=False,
     )
     parser.add_argument(
+        '--merge-peaks',
+        action='store_true',
+        help='Sum duplicate m/z peaks at export and keep the strongest annotation.',
+    )
+    parser.add_argument(
+        '--error-smiles',
+        type=Path,
+        metavar='CSV',
+        help='Write rejected input rows and their rejection reasons to this CSV.',
+    )
+    parser.add_argument(
+        '--progress',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help='Show progress during molecule preparation and prediction.',
+    )
+    parser.add_argument(
+        '--verbose',
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help='Print status messages and warnings (default: enabled).',
+    )
+    parser.add_argument(
+        '-q',
+        '--quiet',
+        action='store_false',
+        dest='verbose',
+        help='Suppress status messages and progress bars (same as --no-verbose).',
+    )
+    parser.add_argument(
         '--debug',
         action=argparse.BooleanOptionalAction,
         help='Receive debug information',
         default=False,
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not args.output.endswith(('.msp', '.mgf')):
+        if args.verbose:
+            print(
+                f'Warning: Unknown output format {args.output}. Writing results to {args.output}.mgf instead.'
+            )
+        args.output += '.mgf'
+    if args.error_smiles is not None:
+        for path in (Path(args.input), Path(args.output)):
+            if args.error_smiles.resolve() == path.resolve() or (
+                path.exists()
+                and args.error_smiles.exists()
+                and args.error_smiles.samefile(path)
+            ):
+                parser.error(
+                    '--error-smiles must differ from the input and spectrum output paths.'
+                )
+    return args
 
 
 def update_args_with_model_params(
     args: argparse.Namespace, model_params: dict
 ) -> argparse.Namespace:
-    if 'rt_supported' in model_params.keys():
-        if not model_params['rt_supported'] and args.rt:
-            print(
-                'Warning: RT prediction is not support by the model. Overwriting user argument to --no-rt.\n'
-            )
-            args.rt = False
-    if 'ccs_supported' in model_params.keys():
-        if not model_params['ccs_supported'] and args.ccs:
-            print(
-                'Warning: CCS prediction is not support by the model. Overwriting user argument to --no-ccs.\n'
-            )
-            args.ccs = False
+    for prop in ('rt', 'ccs'):
+        if getattr(args, prop) and not model_params.get(f'{prop}_supported', True):
+            if args.verbose:
+                print(
+                    f'Warning: Model does not support {prop.upper()} prediction. Ignoring --{prop}.'
+                )
+            setattr(args, prop, False)
     return args
 
 
@@ -134,50 +180,93 @@ metadata_key_map = {
 }
 
 
-def safe_metabolite_creation(smiles):
+def _prepare_structure(smiles, node_encoder, bond_encoder):
+    if not isinstance(smiles, str) or not smiles.strip():
+        raise ValueError('Missing SMILES')
     try:
-        return Metabolite(smiles)
-    except (AssertionError, ValueError):
-        return None
+        mol = Metabolite(smiles)
+    except AssertionError as exc:
+        raise ValueError('Invalid SMILES') from exc
+    if not mol.is_single_connected_structure():
+        raise ValueError('Disconnected structure')
+    if not mol.MOL.GetNumBonds():
+        raise ValueError('Structure has no bonds')
+    for bond in mol.MOL.GetBonds():
+        if bond.GetBondType().name not in bond_encoder.sets['bond_type']:
+            raise ValueError(f'Unsupported bond type: {bond.GetBondType().name}')
+    mol.create_molecular_structure_graph()
+    mol.compute_graph_attributes(node_encoder, bond_encoder)
+    mol.fragment_MOL(depth=1)
+    return mol
 
 
-def build_metabolites(df: pd.DataFrame, model_params: dict):
+def _parse_collision_energy(value):
+    try:
+        energy = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('Invalid collision energy') from exc
+    if not math.isfinite(energy):
+        raise ValueError('Invalid collision energy')
+    return energy
+
+
+def build_metabolites(df: pd.DataFrame, model_params: dict, *, progress=False):
     node_encoder, bond_encoder, setup_encoder, rt_encoder = build_feature_encoders(
         model_params
     )
 
-    # Convert SMILES to Metabolites and create structure graphs and fragmentation trees
-    df['Metabolite'] = df['SMILES'].apply(safe_metabolite_creation)
-    invalid_df = df[df['Metabolite'].isna()][['Name', 'SMILES']]
-    df.dropna(subset=['Metabolite'], inplace=True)
+    rows = df[['SMILES', *metadata_key_map.values()]].itertuples(index=False, name=None)
+    ionization = model_params.get('ionization', 'legacy')
+    valid, molecules, masses, errors = [], [], [], {}
+    for pos, (smiles, *values) in enumerate(
+        tqdm(rows, total=len(df), desc='Prepare molecules', disable=not progress)
+    ):
+        summary = dict(zip(metadata_key_map, values, strict=True))
+        try:
+            mol = _prepare_structure(smiles, node_encoder, bond_encoder)
+            summary['collision_energy'] = _parse_collision_energy(
+                summary['collision_energy']
+            )
+        except ValueError as exc:
+            errors[pos] = str(exc)
+            continue
+        # A category or model mismatch is not a bad SMILES. Fail visibly.
+        mol.add_metadata(summary, setup_encoder, rt_encoder)
+        try:
+            mass = mol.get_theoretical_precursor_mz(ionization=ionization)
+        except InsufficientHydrogenError as exc:
+            errors[pos] = str(exc)
+            continue
+        valid.append(pos)
+        molecules.append(mol)
+        masses.append(mass)
 
-    df['Metabolite'].apply(lambda x: x.create_molecular_structure_graph())
-    df['Metabolite'].apply(
-        lambda x: x.compute_graph_attributes(node_encoder, bond_encoder)
-    )
+    prepared = df.iloc[valid].copy()
+    prepared['CE'] = [mol.metadata['collision_energy'] for mol in molecules]
+    prepared['Precursor_MZ'] = masses
+    prepared['Metabolite'] = molecules
+    prepared['summary'] = [mol.metadata for mol in molecules]
+    rejected = df.iloc[list(errors)].copy()
+    reason_column = 'reason'
+    while reason_column in rejected.columns:
+        reason_column = 'fiora_' + reason_column
+    rejected[reason_column] = list(errors.values())
+    return prepared, rejected
 
-    # Map covariate features to dedicated format and encode
-    df['summary'] = df.apply(
-        lambda x: {key: x[name] for key, name in metadata_key_map.items()}, axis=1
-    )
-    df.apply(
-        lambda x: x['Metabolite'].add_metadata(x['summary'], setup_encoder, rt_encoder),
-        axis=1,
-    )
 
-    # Fragment compounds
-    df['Metabolite'].apply(lambda x: x.fragment_MOL(depth=1))
-    return df, invalid_df
+def _export_spectrum(peaks, version, merge):
+    comment = f'In silico generated spectrum by {version}'
+    if merge:
+        peaks, alternatives = merge_duplicate_peaks(peaks)
+        if alternatives:
+            comment += '; additional SMILES by m/z: ' + ', '.join(
+                f'{mz}: {count}' for mz, count in alternatives
+            )
+    return peaks, f'"{comment}"'
 
 
 def prepare_output(args, df, model):
-    df['peaks'] = df['sim_peaks']
     df['Formula'] = df['Metabolite'].apply(lambda x: x.Formula)
-    df['Precursor_MZ'] = df['Metabolite'].apply(
-        lambda x: x.get_theoretical_precursor_mz(
-            ionization=model.model_params.get('ionization', 'legacy')
-        )
-    )
 
     # Rename certain columns
     if 'RT_pred' in df.columns:
@@ -191,7 +280,12 @@ def prepare_output(args, df, model):
         if 'version' in model.model_params
         else '(pre-release version v0.0.0)'
     )
-    df['Comment'] = f'"In silico generated spectrum by {version}"'
+    df['peaks'], df['Comment'] = zip(
+        *(
+            _export_spectrum(peaks, version, args.merge_peaks)
+            for peaks in df['sim_peaks']
+        )
+    )
     df['COMMENT'] = df['Comment']
 
     # Write output file
@@ -218,7 +312,7 @@ def prepare_output(args, df, model):
             headers=headers,
             annotation=args.annotation,
         )
-    elif args.output.endswith('.mgf'):
+    else:
         headers = [
             'TITLE',
             'SMILES',
@@ -246,42 +340,11 @@ def prepare_output(args, df, model):
             },
             annotation=args.annotation,
         )
-    else:
-        print(
-            f'Warning: Unknown output format {args.output}. Writing results to {args.output}.mgf instead.'
-        )
-        args.output = args.output + '.mgf'
-        headers = [
-            'TITLE',
-            'SMILES',
-            'FORMULA',
-            'PRECURSORTYPE',
-            'COLLISIONENERGY',
-            'INSTRUMENTTYPE',
-        ]
-        if args.rt:
-            headers.append('RETENTIONTIME')
-        if args.ccs:
-            headers.append('CCS')
-        headers.append('COMMENT')
-        mgfWriter.write_mgf(
-            df,
-            path=args.output,
-            write_header=True,
-            headers=headers,
-            header_map={
-                'TITLE': 'Name',
-                'PRECURSORTYPE': 'Precursor_type',
-                'INSTRUMENTTYPE': 'Instrument_type',
-                'COLLISIONENERGY': 'CE',
-            },
-            annotation=args.annotation,
-        )
 
 
 def main() -> None:
     args = parse_args()
-    if args.debug:
+    if args.verbose and args.debug:
         print(f'Running fiora prediction with the following parameters: {args}\n')
 
     # Load model
@@ -300,7 +363,8 @@ def main() -> None:
 
     if args.ionization:
         model.model_params['ionization'] = args.ionization
-    print_model_messages(model.model_params)
+    if args.verbose:
+        print_model_messages(model.model_params)
     args = update_args_with_model_params(args, model.model_params)
 
     model.eval()
@@ -309,26 +373,40 @@ def main() -> None:
     # Set up Fiora
     fiora = SimulationFramework(None, dev=args.dev)
 
-    # Load the data
-    df = pd.read_csv(args.input)
+    # Preserve identifiers and literal values such as "NA" in the rejection report.
+    df = pd.read_csv(args.input, dtype=str, keep_default_na=False)
 
     # Construct molecular structure graphs and fragmentation trees
-    df, invalid_df = build_metabolites(df, model.model_params)
-    if invalid_df.shape[0] > 0:
+    progress = args.verbose and args.progress
+    df, invalid_df = build_metabolites(df, model.model_params, progress=progress)
+    if args.error_smiles is not None:
+        invalid_df.to_csv(args.error_smiles, index=False)
+    if args.verbose and not invalid_df.empty:
+        print(f'Warning: Skipped {len(invalid_df)} invalid or unsupported input rows.')
         if args.debug:
-            print('Warning: The following input SMILES could not be read or formatted:')
-            print(invalid_df)
-        else:
+            reason_column = invalid_df.columns[-1]
+            print(invalid_df[['Name', 'SMILES', reason_column]].to_string(index=False))
+        elif args.error_smiles is None:
             print(
-                'Warning: Some SMILES could not be read or formatted. Run with --debug flag for more information.'
+                'Use --debug for details or --error-smiles CSV to save rejected rows.'
             )
+    if df.empty:
+        raise SystemExit('No valid molecules to predict. Check the input rows.')
 
     # Simulate compound fragmentation
-    df = fiora.simulate_all(df, model, groundtruth=False, min_intensity=args.min_prob)
+    df = fiora.simulate_all(
+        df,
+        model,
+        groundtruth=False,
+        min_intensity=args.min_prob,
+        progress=progress,
+        progress_desc='Predict spectra',
+    )
 
     # Prepare Output
     prepare_output(args, df, model)
-    print(f'Finished prediction. Exported MS/MS spectra to {args.output}.')
+    if args.verbose:
+        print(f'Finished prediction. Exported MS/MS spectra to {args.output}.')
 
 
 if __name__ == '__main__':
