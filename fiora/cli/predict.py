@@ -70,9 +70,22 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         '--min_prob',
-        help='Minimum peak probability to be recorded in the spectrum',
+        help='Absolute fragment probability cutoff before export (default: 0.001).',
         type=float,
         default=0.001,
+    )
+    parser.add_argument(
+        '--min-relative-intensity',
+        type=float,
+        metavar='FRACTION',
+        default=0.0,
+        help='Keep peaks at or above this fraction of the base peak after merging (0 to 1).',
+    )
+    parser.add_argument(
+        '--normalize-intensity',
+        type=float,
+        metavar='TARGET',
+        help='Scale each exported spectrum so its strongest peak has this intensity.',
     )
 
     parser.add_argument(
@@ -130,6 +143,12 @@ def parse_args() -> argparse.Namespace:
         default=False,
     )
     args = parser.parse_args()
+    if not 0 <= args.min_relative_intensity <= 1:
+        parser.error('--min-relative-intensity must be between 0 and 1.')
+    if args.normalize_intensity is not None and not (
+        0 < args.normalize_intensity < math.inf
+    ):
+        parser.error('--normalize-intensity must be finite and positive.')
     if not args.output.endswith(('.msp', '.mgf')):
         if args.verbose:
             print(
@@ -254,14 +273,37 @@ def build_metabolites(df: pd.DataFrame, model_params: dict, *, progress=False):
     return prepared, rejected
 
 
-def _export_spectrum(peaks, version, merge):
-    comment = f'In silico generated spectrum by {version}'
+def _export_spectrum(
+    peaks, version, merge, *, min_relative_intensity=0.0, normalize_intensity=None
+):
+    """Apply export options to final intensities without changing model predictions."""
+    alternatives = []
     if merge:
         peaks, alternatives = merge_duplicate_peaks(peaks)
-        if alternatives:
-            comment += '; additional SMILES by m/z: ' + ', '.join(
-                f'{mz}: {count}' for mz, count in alternatives
-            )
+
+    if min_relative_intensity or normalize_intensity is not None:
+        base_peak = max(peaks['intensity'], default=0.0)
+        if min_relative_intensity:
+            cutoff = min_relative_intensity * base_peak
+            keep = [i for i, value in enumerate(peaks['intensity']) if value >= cutoff]
+            peaks = {key: [values[i] for i in keep] for key, values in peaks.items()}
+            if alternatives:
+                retained = set(peaks['mz'])
+                alternatives = [item for item in alternatives if item[0] in retained]
+        if normalize_intensity is not None and base_peak > 0:
+            peaks = {
+                **peaks,
+                'intensity': [
+                    value / base_peak * normalize_intensity
+                    for value in peaks['intensity']
+                ],
+            }
+
+    comment = f'In silico generated spectrum by {version}'
+    if alternatives:
+        comment += '; additional SMILES by m/z: ' + ', '.join(
+            f'{mz}: {count}' for mz, count in alternatives
+        )
     return peaks, f'"{comment}"'
 
 
@@ -282,7 +324,13 @@ def prepare_output(args, df, model):
     )
     df['peaks'], df['Comment'] = zip(
         *(
-            _export_spectrum(peaks, version, args.merge_peaks)
+            _export_spectrum(
+                peaks,
+                version,
+                args.merge_peaks,
+                min_relative_intensity=args.min_relative_intensity,
+                normalize_intensity=args.normalize_intensity,
+            )
             for peaks in df['sim_peaks']
         )
     )

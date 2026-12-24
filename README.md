@@ -90,6 +90,10 @@ hides status messages and progress bars.
 With `--annotation`, the strongest peak supplies the label. The spectrum
 comment lists the number of additional SMILES per merged m/z.
 
+After `--min_prob` and optional merging, `--min-relative-intensity 0.01` keeps
+peaks at or above 1% of each spectrum's strongest peak. `--normalize-intensity 100`
+scales that peak to 100. Both options are independent and off by default.
+
 ### Ion masses and hydrogen losses
 
 `--ionization` overrides the checkpoint setting. New training runs and older
