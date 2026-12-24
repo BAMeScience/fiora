@@ -27,7 +27,7 @@ from fiora.GNN.Losses import (
     WeightedMSEMetric,
 )
 from fiora.IO.LibraryLoader import LibraryLoader
-from fiora.MOL.constants import DEFAULT_MODES, DEFAULT_PPM
+from fiora.MOL.constants import DEFAULT_MODES, DEFAULT_PPM, PPM
 from fiora.MOL.Metabolite import Metabolite
 from fiora.MOL.MetaboliteIndex import MetaboliteIndex
 
@@ -145,9 +145,16 @@ def parse_args() -> argparse.Namespace:
         '--ppm',
         type=float,
         default=None,
-        help='Default ppm tolerance if column missing.',
+        help=(
+            'Default relative m/z tolerance, as a fraction of m/z (1e-5 = 10 ppm), '
+            'used when the tolerance column is missing or empty. Default: 1e-4 (100 ppm).'
+        ),
     )
-    parser.add_argument('--ppm-col', default='ppm_peak_tolerance')
+    parser.add_argument(
+        '--ppm-col',
+        default='ppm_peak_tolerance',
+        help='Column with a per-spectrum relative m/z tolerance (1e-5 = 10 ppm).',
+    )
     parser.add_argument('--summary-col', default='summary')
     parser.add_argument('--peaks-col', default='peaks')
     parser.add_argument('--smiles-col', default='SMILES')
@@ -357,15 +364,30 @@ def _prepare_metabolite_task(task):
     return idx, mol
 
 
+# Tolerances are relative (a fraction of m/z), so 1e-5 is 10 ppm. A value this large
+# is almost certainly given in ppm and would match nearly every peak to a fragment.
+MAX_RELATIVE_TOLERANCE = 1e-2
+
+
+def _check_tolerance(tol: float, source: str) -> float:
+    if tol >= MAX_RELATIVE_TOLERANCE:
+        raise ValueError(
+            f'{source} = {tol:g} is too large for a relative m/z tolerance. '
+            f'Tolerances are a fraction of m/z, not ppm (1e-5 = 10 ppm); '
+            f'for {tol:g} ppm use {tol * PPM:g}.'
+        )
+    return tol
+
+
 def _resolve_tolerance(record: dict, ppm_col: str, ppm_default: float) -> float:
     tol = ppm_default
     if ppm_col in record:
         try:
             val = float(record[ppm_col])
-            if not np.isnan(val):
-                tol = val
-        except Exception:
-            pass
+        except (TypeError, ValueError):
+            val = np.nan
+        if not np.isnan(val):
+            tol = _check_tolerance(val, f"'{ppm_col}' value")
     return tol
 
 
@@ -576,7 +598,9 @@ def main() -> None:
         df['Metabolite'].apply(lambda x: x.fragment_MOL(depth=args.fragmentation_depth))
 
     # Match peaks to fragments
-    ppm_default = args.ppm if args.ppm is not None else DEFAULT_PPM
+    ppm_default = _check_tolerance(
+        args.ppm if args.ppm is not None else DEFAULT_PPM, '--ppm'
+    )
     match_invalid = []
     match_tasks = (
         (
