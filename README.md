@@ -108,7 +108,11 @@ fiora-train \
   --precursor-modes "[M+H]+,[M-H]-,[M]+,[M]-"
 ```
 
-The optional `ppm_peak_tolerance` column sets the m/z tolerance used to match each spectrum's peaks to fragments (`--ppm` sets the default for rows without it). It is a relative tolerance, a fraction of m/z: `1e-5` means 10 ppm. `fiora-train` stops with an error for values of `0.01` or larger, which are almost certainly given in ppm.
+The optional `ppm_peak_tolerance` column sets a relative tolerance for matching peaks to fragments. Use a fraction of m/z: `1e-5` means 10 ppm, not `10`. Missing or unreadable values use `--ppm` (default: `1e-4`, or 100 ppm). Before building graphs, `fiora-train` rejects negative values, explicit `NaN` or infinity, and relative tolerances of `0.01` or larger.
+
+The matching window on either side of a peak is `max(m/z * tolerance, 0.01 Da)`. For example, at m/z 200, a requested 10 ppm gives 0.002 Da, so FIORA uses the 0.01 Da minimum (50 ppm). A tolerance of zero uses this minimum at every m/z.
+
+With the default concatenated embeddings, `--embedding-dimension` rounds down separately for the three node features and two edge features. For example, `16` produces 15 node channels and 16 edge channels. With `--residual-connections`, the effective node width must equal `--hidden-dimension`.
 
 To persist per-epoch training history, add `--history-out` (supports `.json` or `.csv`):
 

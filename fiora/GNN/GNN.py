@@ -75,6 +75,13 @@ class GNN(torch.nn.Module):
 
         super().__init__()
 
+        if depth > 0 and residual_connections and embedding_dim != hidden_features:
+            raise ValueError(
+                'Residual connections require the effective node embedding width '
+                f'({embedding_dim}) to match the hidden dimension ({hidden_features}). '
+                'Concatenated embeddings round down to a multiple of the node feature count.'
+            )
+
         self.activation = torch.nn.ELU()
         self.input_dropout = torch.nn.Dropout(input_dropout)
         self.latent_dropout = torch.nn.Dropout(latent_dropout)
@@ -142,6 +149,9 @@ class GNN(torch.nn.Module):
             if self.input_embedding_dim is None:
                 raise ValueError('embedding_dim must be provided when depth=0.')
             return self.input_embedding_dim
-        return self.graph_layers[-1].out_channels * (
-            len(self.graph_layers) + 1 if self.layer_stacking else 1
-        )
+        layer = self.graph_layers[-1]
+        width = layer.out_channels * getattr(layer, 'heads', 1)
+        if not self.layer_stacking:
+            return width
+        # forward() stacks the original node embedding once, then each hidden layer.
+        return self.input_embedding_dim + len(self.graph_layers) * width

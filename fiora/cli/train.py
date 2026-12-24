@@ -26,8 +26,7 @@ from fiora.GNN.Losses import (
     WeightedMSELoss,
     WeightedMSEMetric,
 )
-from fiora.IO.LibraryLoader import LibraryLoader
-from fiora.MOL.constants import DEFAULT_MODES, DEFAULT_PPM, PPM
+from fiora.MOL.constants import DEFAULT_MODES, DEFAULT_PPM, MIN_ABS_TOLERANCE, PPM
 from fiora.MOL.Metabolite import Metabolite
 from fiora.MOL.MetaboliteIndex import MetaboliteIndex
 
@@ -81,7 +80,10 @@ def parse_args() -> argparse.Namespace:
         '--embedding-dimension',
         type=int,
         default=None,
-        help='Override embedding dimension (default from model params).',
+        help=(
+            'Embedding width. Concatenation rounds down to a multiple of the '
+            'feature count (3 node features, 2 edge features).'
+        ),
     )
     parser.add_argument(
         '--dense-dim',
@@ -147,7 +149,8 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             'Default relative m/z tolerance, as a fraction of m/z (1e-5 = 10 ppm), '
-            'used when the tolerance column is missing or empty. Default: 1e-4 (100 ppm).'
+            'used when the tolerance column is missing or empty. Default: 1e-4 (100 ppm). '
+            f'The matching window is at least +/-{MIN_ABS_TOLERANCE:g} Da.'
         ),
     )
     parser.add_argument(
@@ -370,6 +373,10 @@ MAX_RELATIVE_TOLERANCE = 1e-2
 
 
 def _check_tolerance(tol: float, source: str) -> float:
+    if not np.isfinite(tol) or tol < 0:
+        raise ValueError(
+            f'{source} = {tol:g}: relative m/z tolerance must be finite and nonnegative.'
+        )
     if tol >= MAX_RELATIVE_TOLERANCE:
         raise ValueError(
             f'{source} = {tol:g} is too large for a relative m/z tolerance. '
@@ -380,15 +387,42 @@ def _check_tolerance(tol: float, source: str) -> float:
 
 
 def _resolve_tolerance(record: dict, ppm_col: str, ppm_default: float) -> float:
-    tol = ppm_default
-    if ppm_col in record:
-        try:
-            val = float(record[ppm_col])
-        except (TypeError, ValueError):
-            val = np.nan
-        if not np.isnan(val):
-            tol = _check_tolerance(val, f"'{ppm_col}' value")
-    return tol
+    raw = record.get(ppm_col)
+    if _is_missing_value(raw):
+        return ppm_default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return ppm_default
+    return _check_tolerance(val, f"'{ppm_col}' value")
+
+
+def _read_training_csv(args: argparse.Namespace) -> pd.DataFrame:
+    default = _check_tolerance(
+        args.ppm if args.ppm is not None else DEFAULT_PPM, '--ppm'
+    )
+    col = args.ppm_col
+    df = pd.read_csv(
+        args.input,
+        index_col=None if args.no_index_col else args.index_col,
+        low_memory=False,
+        # Keep a literal "NaN" distinct from a blank cell in this column only.
+        converters={col: str},
+    )
+    if args.max_rows:
+        df = df.iloc[: args.max_rows].copy()
+
+    if col not in df:
+        df[col] = default
+    else:
+        tolerances = []
+        for idx, raw in df[col].items():
+            try:
+                tolerances.append(_resolve_tolerance({col: raw}, col, default))
+            except ValueError as exc:
+                raise ValueError(f'CSV row index {idx!r}: {exc}') from exc
+        df[col] = tolerances
+    return df
 
 
 def _match_peaks_task(task):
@@ -482,20 +516,10 @@ def _split_geo_data(
 
 def main() -> None:
     args = parse_args()
+    df = _read_training_csv(args)
     dev = _resolve_device(args.device)
     np.seterr(invalid='ignore')
     seed_everything(args.seed)
-
-    index_col = None if args.no_index_col else args.index_col
-    loader = LibraryLoader()
-    df = (
-        loader.load_from_csv(args.input)
-        if index_col == 0
-        else pd.read_csv(args.input, index_col=index_col, low_memory=False)
-    )
-
-    if args.max_rows:
-        df = df.iloc[: args.max_rows].copy()
 
     df = _parse_dict_columns(df, [args.summary_col, args.peaks_col])
 
@@ -598,16 +622,13 @@ def main() -> None:
         df['Metabolite'].apply(lambda x: x.fragment_MOL(depth=args.fragmentation_depth))
 
     # Match peaks to fragments
-    ppm_default = _check_tolerance(
-        args.ppm if args.ppm is not None else DEFAULT_PPM, '--ppm'
-    )
     match_invalid = []
     match_tasks = (
         (
             idx,
             row['Metabolite'],
             row.get(args.peaks_col),
-            _resolve_tolerance(row, args.ppm_col, ppm_default),
+            row[args.ppm_col],
         )
         for idx, row in df.iterrows()
     )

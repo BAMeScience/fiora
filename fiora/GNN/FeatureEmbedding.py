@@ -15,6 +15,12 @@ class FeatureEmbedding(torch.nn.Module):
 
         self.aggregation_type = aggregation_type
         self.feature_dim = dim
+        minimum = len(feature_dict) if aggregation_type == 'concat' else 1
+        if dim < minimum:
+            raise ValueError(
+                f'Embedding dimension must be at least {minimum} for '
+                f'{len(feature_dict)} features with {aggregation_type} aggregation, got {dim}.'
+            )
         if aggregation_type == 'concat':
             num_features = len(feature_dict.keys())
             self.feature_dim = int(dim / num_features)
