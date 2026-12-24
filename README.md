@@ -72,37 +72,6 @@ See example [input file](examples/example_input.csv).
 
 Predicted spectra are provided in standard `msp` and `mgf` format.
 
-### Ion masses and hydrogen losses
-
-`--ionization` controls how FIORA interprets the five hydrogen-shift channels
-on each side of a cleaved bond. It does not change the GNN output dimensions.
-Prediction, evaluation and resumed training use the checkpoint setting unless
-overridden. Older checkpoints and new training runs default to `legacy`.
-
-| Setting | Behavior |
-| --- | --- |
-| `legacy` | Reproduce the original mass offsets, annotations and peak matching. |
-| `charge` | Use the precursor polarity for fragment masses and annotations. Match only the specified precursor ion to the precursor target. |
-| `filtered` | As `charge`, but omit impossible hydrogen losses at export, without redistributing probabilities. Prediction and evaluation only. |
-| `masked` | As `charge`, but exclude impossible losses and non-fragmenting edges before softmax and from training targets. The precursor stays available. |
-
-For example, to apply the conservative export filter to the packaged model:
-
-```bash
-fiora-predict -i examples/example_input.csv -o examples/example_spec.mgf \
-  --annotation --ionization filtered
-```
-
-In the corrected modes the SMILES denotes the RDKit reference fragment,
-not the rearranged ion. For a singly charged hydrogen ion, the mass is
-`RDKit exact mass + delta_H * hydrogen mass + (formal charge - ion charge) * electron mass`.
-This avoids counting the charge twice. An annotation such as `[M-3H]-`
-requires three removable hydrogens in the reference fragment; deuterium and
-tritium do not count. This is a necessary composition check, not a prediction
-of chemical stability. The corrected modes require single-bond cleavage
-(`--fragmentation-depth 1`, the default) and do not support other adducts or
-multiply charged ions.
-
 ### Example usage
 
 Run the fiora-predict from within this directory
@@ -110,6 +79,23 @@ Run the fiora-predict from within this directory
     fiora-predict -i examples/example_input.csv  -o examples/example_spec.mgf
 
 By default, an open-source model is selected automatically, and predictions typically complete within a few seconds. For faster performance, specify a GPU device using the `--dev` option (e.g., `--dev cuda:0`). The output file (e.g., examples/example_spec.mgf) can be compared with the [expected results](examples/expected_output.mgf) to verify model accuracy. This verification is automatically performed by running pytest (as described above).
+
+### Ion masses and hydrogen losses
+
+`--ionization` overrides the checkpoint setting. New training runs and older
+checkpoints default to `legacy`.
+
+| Mode | Behavior |
+| --- | --- |
+| `legacy` | Keep the original masses, annotations and peak matching. |
+| `charge` | Use precursor polarity for fragment masses and labels. Match only the specified precursor ion. |
+| `filtered` | As `charge`, but omit impossible hydrogen losses without rescaling other peaks. Prediction and evaluation only. |
+| `masked` | As `charge`, but exclude impossible losses and non-fragmenting bonds from both training targets and probability normalization. |
+
+Non-legacy modes require one cleavage (`--fragmentation-depth 1`) and singly
+charged ions with no adducts other than hydrogen. In `filtered` and `masked`,
+`[M-3H]-` requires at least three hydrogens in the annotated reference fragment,
+excluding deuterium and tritium. See the [mass calculation](fiora/MOL/ionization.py).
 
 ### Models and Resources
 
@@ -151,36 +137,21 @@ To persist per-epoch training history, add `--history-out` (supports `.json` or 
 fiora-train ... --history-out checkpoints/fiora_history.json
 ```
 
-To train with hydrogen constraints, add `--ionization masked` to the training
-command and use a separate checkpoint path. The model stores this setting in
-its parameters. The MSnLib preprocessing script also accepts `--ionization`
-(`legacy`, `charge` or `masked`) for its quality filters. Changing that setting
-can change the rows retained. For a controlled comparison, reuse the same CSV,
-group split and seed, and check the number of retained training rows.
+**Ionization.** Use `--ionization masked` to constrain training and prediction.
+`--use-validation-mask` affects only validation loss and metrics. Preprocessing
+and training can retain different spectra depending on ionization mode. Compare
+runs using the same CSV, splits and seed, and check the retained row counts.
 
-When a `datasplit` column is present, training uses only the configured training
-and validation labels. It never replaces explicit labels with a random split.
-Training-only input is allowed; if filtering removes an entire input split,
-training stops. Spectra with malformed peaks or no matched intensity are skipped.
-Without a split column, the trainer splits by `group_id` when available.
-Group IDs may be numbers or strings and must not be missing when grouping is
-enabled. Group membership is independent of fragmentation caching: different
-atom orderings of the same molecule get separate trees.
+**Data splits.** FIORA respects `datasplit` labels and ignores held-out rows.
+Without `datasplit`, it splits by `group_id` when available (nonempty strings or
+numbers). Training skips malformed or unmatched spectra and stops if filtering
+empties an existing training or validation split.
 
-New models encode the four MSnLib precursor modes `[M+H]+`, `[M-H]-`, `[M]+`
-and `[M]-` by default. Use `--precursor-modes` to specify a different set.
-Training, evaluation and prediction reject precursor modes outside the
-configured set. Unknown instruments still use the dedicated "other" category.
-
-`--resume checkpoints/fiora.pt` restores the weights, feature layout, category
-order, training target and ionization setting. The optimizer and scheduler
-start fresh. New checkpoints also store the collision-energy and molecular-weight
-normalization limits. For older models trained with nondefault limits, supply
-`--ce-upper-limit` and `--weight-upper-limit` when resuming.
-
-`--use-validation-mask` limits the validation loss and metric to valid fragment
-channels and the precursor. This is separate from `--ionization masked`, which
-also constrains training and prediction.
+**Checkpoints.** The four precursor modes shown above are the defaults. FIORA
+rejects modes outside the configured set. `--resume checkpoints/fiora.pt` restores
+weights and model settings but resets the optimizer and scheduler. For older
+checkpoints with custom normalization, pass the original `--ce-upper-limit`
+and `--weight-upper-limit`.
 
 ### Model Evaluation CLI
 
@@ -196,21 +167,12 @@ fiora-eval \
 
 This prints split-level summary scores (default: `spectral_sqrt_cosine`) and, when available, also reports precursor-excluded metrics (`spectral_sqrt_cosine_wo_prec`, `spectral_sqrt_cosine_avg`). Per-split result files like `validation_eval.csv` and `test_eval.csv` are written when `--output-dir` is set.
 
-If removing the precursor leaves either spectrum without intensity, the
-precursor-excluded cosine is zero. Such rows still count toward the mean.
-If the peaks column is present, evaluation stops on malformed spectra in the
-selected splits instead of silently omitting them from the mean. Without a
-peaks column, evaluation runs prediction only.
+If precursor removal leaves either spectrum empty, the precursor-excluded score
+counts as zero.
 
-Compare export settings on the same validation spectra and frozen weights:
-
-```bash
-for mode in legacy charge filtered; do
-  fiora-eval -i resources/data/msnlib/library.csv \
-    -m fiora/resources/models/fiora_OS_v1.0.0.pt \
-    --splits validation --ionization "$mode" --output-dir "checkpoints/eval-$mode"
-done
-```
+Evaluation stops on malformed peaks in the selected splits. Without a `peaks`
+column, it runs prediction only. To test the export filter on validation data,
+add `--splits validation --ionization filtered`.
 
 ### Model Info CLI
 
