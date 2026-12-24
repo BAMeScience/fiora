@@ -108,6 +108,8 @@ fiora-train \
   --precursor-modes "[M+H]+,[M-H]-,[M]+,[M]-"
 ```
 
+The optional `ppm_peak_tolerance` column sets the m/z tolerance used to match each spectrum's peaks to fragments (`--ppm` sets the default for rows without it). It is a relative tolerance, a fraction of m/z: `1e-5` means 10 ppm. `fiora-train` stops with an error for values of `0.01` or larger, which are almost certainly given in ppm.
+
 To persist per-epoch training history, add `--history-out` (supports `.json` or `.csv`):
 
 ```bash
