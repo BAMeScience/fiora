@@ -6,3 +6,11 @@
 **.vscode
 **__pycache__
 **.ipynb_checkpoints
+
+# Local training, evaluation and example predictions
+/checkpoints/
+/examples/example_spec.mgf
+
+# Downloaded and preprocessed MSnLib spectra
+/resources/data/msnlib/raw/
+/resources/data/msnlib/library.csv
